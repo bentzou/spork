@@ -102,6 +102,9 @@ field_of() {
     status | COL="$col" REPO="$name" perl -CSD -ne '
         chomp;
         if ($. == 1) {
+            # The trailing header "BRANCH (WORKTREE)" names one column;
+            # field_of addresses it as BRANCH.
+            s/BRANCH \(WORKTREE\)$/BRANCH/;
             while (/(\S+)/g) { push @labels, $1; push @starts, $-[1]; }
             next;
         }
@@ -327,7 +330,7 @@ check "pr-<n> branch shows its number" "#4567" "$(field_of PR p1)"
 # Open clones on trunk have no PR: the cell stays blank.
 check "open trunk clone -> blank PR" "" "$(field_of PR p2)"
 # PR renders as its own column, just before the trailing BRANCH.
-check "PR sits before BRANCH" "PR BRANCH" "$(status | head -1 | awk '{print $(NF-1), $NF}')"
+check "PR sits before BRANCH" "PR BRANCH (WORKTREE)" "$(status | head -1 | awk '{print $(NF-2), $(NF-1), $NF}')"
 
 # ---------------------------------------------------------------------------
 echo
@@ -519,6 +522,10 @@ check "worktree_parent fails on a full clone" "1" "$(lib worktree_parent "$WS/p1
 
 # Table level: REP shows the parent clone; BRANCH carries the worktree name.
 out=$(status)
+case "$(head -n1 <<<"$out")" in
+    *" BRANCH (WORKTREE)") ok "header names the cell's shape" ;;
+    *) bad "header names the cell's shape (got [$(head -n1 <<<"$out")])" ;;
+esac
 check "no row is named after the worktree" "0" "$(grep -cE '^ *p1-side ' <<<"$out")"
 wt_row=$(grep -F 'wt-feature' <<<"$out")
 check "worktree row REP is the parent clone" "p1" "$(awk '{print $1}' <<<"$wt_row")"

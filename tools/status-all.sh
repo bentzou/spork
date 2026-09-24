@@ -295,7 +295,7 @@ printf '%s%*s   %-*s   %-*s   %-*s   %-*s   %-*s   %s%s\n' \
     "$state_width" "STATE" \
     "$agent_width" "AGENT" \
     "$age_width" "AGE" \
-    "$pr_width" "PR" "BRANCH" \
+    "$pr_width" "PR" "BRANCH (WORKTREE)" \
     "$c_head_reset"
 
 active_idx=()
