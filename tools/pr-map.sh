@@ -42,8 +42,8 @@ if ! open_rows=$(gh pr list --repo "$slug" --limit 500 \
     exit 0
 fi
 
-# Pool branches worth a merged probe: checked out somewhere, not trunk, not
-# detached, not already open. Deduped — two clones on one branch is one probe.
+# Pool branches worth a merged probe: checked out somewhere (clone or
+# worktree — status shows both), not trunk, not detached, not already open. Deduped — two clones on one branch is one probe.
 declare -a candidates=()
 while IFS= read -r path; do
     branch=$(git -C "$path" rev-parse --abbrev-ref HEAD 2>/dev/null) || continue
@@ -53,7 +53,7 @@ while IFS= read -r path; do
         [[ "$seen" == "$branch" ]] && continue 2
     done
     candidates+=("$branch")
-done < <(spork_clones)
+done < <(spork_checkouts)
 
 merged_rows=""
 merged_count=0

@@ -13,7 +13,9 @@
 #          LOCK_DIR CLAIMS_DIR ORIGIN_URL TRUNK_BRANCH CLONE_PREFIX
 # Provides: spork_clones — echoes each subdir of BASE_DIR whose
 #           remote.origin.url matches ORIGIN_URL (one absolute path per line,
-#           trailing slash).
+#           trailing slash), minus linked git worktrees.
+#           spork_worktrees / spork_checkouts / worktree_parent — the
+#           worktrees beside those clones, and both sets together.
 #           is_ready — true if a clone is on trunk, clean, and in sync.
 #           clone_occupied / try_claim / release_claim — clone occupancy via
 #           live-PID claims under CLAIMS_DIR (see "Claims" below).
@@ -111,8 +113,33 @@ clone_origin_url() {
     fi
 }
 
-spork_clones() {
-    local path url
+spork_clones() { _spork_scan clones; }
+
+# Git worktrees of a clone that sit beside it in BASE_DIR (`git worktree add
+# ../p1-side`). They share the parent's config, so their origin matches too,
+# but they are not pool clones: claim/clean/sync must never hand one out or
+# reset it. Only the status table (and the PR cache it reads) looks at them.
+spork_worktrees() { _spork_scan worktrees; }
+
+# Clones and worktrees together, in natural order — every checkout that can
+# hold a session or a branch.
+spork_checkouts() { _spork_scan all; }
+
+# Echoes the parent clone's path for a linked worktree and returns 0; returns 1
+# for anything else. A worktree's `.git` is a file pointing at
+# <parent>/.git/worktrees/<name>. Other gitfile layouts (submodules,
+# --separate-git-dir) don't match that shape and so count as ordinary clones.
+worktree_parent() {
+    local path="${1%/}" line gitdir
+    [[ -f "$path/.git" ]] || return 1
+    IFS= read -r line < "$path/.git" || [[ -n "$line" ]] || return 1
+    gitdir="${line#gitdir: }"
+    [[ "$gitdir" == */.git/worktrees/* ]] || return 1
+    printf '%s\n' "${gitdir%/.git/worktrees/*}"
+}
+
+_spork_scan() {
+    local mode="$1" path url is_wt
     shopt -s nullglob
     # The shell glob sorts lexicographically, which interleaves p10 between p1
     # and p2. Pipe through `sort -V` for natural (version) order so numeric
@@ -121,9 +148,14 @@ spork_clones() {
     # "first ready" choice, so fixing it here corrects both.
     for path in "$BASE_DIR"/*/; do
         url=$(clone_origin_url "$path")
-        if [[ "$url" == "$ORIGIN_URL" ]]; then
-            echo "$path"
-        fi
+        [[ "$url" == "$ORIGIN_URL" ]] || continue
+        is_wt=0
+        worktree_parent "$path" >/dev/null && is_wt=1
+        case "$mode" in
+            clones)    (( is_wt )) && continue ;;
+            worktrees) (( is_wt )) || continue ;;
+        esac
+        echo "$path"
     done | sort -V
 }
 

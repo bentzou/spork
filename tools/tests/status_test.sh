@@ -504,6 +504,47 @@ check "last-sync footer exits 0" "0" "$?"
 
 # ---------------------------------------------------------------------------
 echo
+echo "worktrees: listed under their parent clone, kept out of the clone pool"
+
+make_workspace 2
+git -C "$WS/p1" worktree add -q -b wt-feature "$WS/p1-side" 2>/dev/null
+lib() { ( cd "$WS" && . ./.spork/tools/_lib.sh && "$@" ); }
+
+# Unit level: discovery tells clones and worktrees apart.
+check "spork_clones skips the worktree" "0" "$(lib spork_clones | grep -c 'p1-side')"
+check "spork_worktrees lists the worktree" "$WS/p1-side/" "$(lib spork_worktrees)"
+check "spork_checkouts lists both" "1" "$(lib spork_checkouts | grep -c 'p1-side')"
+check "worktree_parent names the parent clone" "p1" "$(basename "$(lib worktree_parent "$WS/p1-side")")"
+check "worktree_parent fails on a full clone" "1" "$(lib worktree_parent "$WS/p1" >/dev/null; echo $?)"
+
+# Table level: REP shows the parent clone; BRANCH carries the worktree name.
+out=$(status)
+check "no row is named after the worktree" "0" "$(grep -cE '^ *p1-side ' <<<"$out")"
+wt_row=$(grep -F 'wt-feature' <<<"$out")
+check "worktree row REP is the parent clone" "p1" "$(awk '{print $1}' <<<"$wt_row")"
+case "$wt_row" in
+    *"wt-feature (p1-side)") ok "BRANCH reads 'branch (worktree)'" ;;
+    *) bad "BRANCH reads 'branch (worktree)' (got [$wt_row])" ;;
+esac
+check "parent clone row keeps a plain BRANCH" "1" "$(grep -cE '^ *p1 .* main$' <<<"$out")"
+hdr=$(head -n1 <<<"$out")
+hdr_prefix="${hdr%%BRANCH*}"
+row_prefix="${wt_row%%wt-feature*}"
+check "worktree row BRANCH aligns with the header" "${#hdr_prefix}" "${#row_prefix}"
+
+# A merged worktree is not a `just clean` target: no reclaim nudge names it.
+mkdir -p "$WS/.spork.local/runtime"
+oid=$(git -C "$WS/p1-side" rev-parse HEAD)
+printf 'wt-feature\t321\tmerged\t%s\n' "$oid" > "$WS/.spork.local/runtime/pr-map"
+out=$(status)
+check "merged worktree shows the verdict" "1" "$(grep -F 'wt-feature' <<<"$out" | grep -c merged)"
+case "$(tail -1 <<<"$out")" in
+    *"just clean"*) bad "merged worktree gets no clean nudge (got [$(tail -1 <<<"$out")])" ;;
+    *) ok "merged worktree gets no clean nudge" ;;
+esac
+
+# ---------------------------------------------------------------------------
+echo
 nfail=$(wc -l < "$FAILFILE" | tr -d ' ')
 echo "failed: $nfail"
 (( nfail == 0 ))

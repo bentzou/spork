@@ -1,5 +1,7 @@
 #!/bin/bash
-# status-all.sh — one-line status per clone in this spork workspace.
+# status-all.sh — one-line status per clone in this spork workspace. Git
+# worktrees beside a clone get their own row under the parent's name, with the
+# worktree folder shown after the branch: `feature (p1-side)`.
 #
 # Read-only: uses local ref state. Run `just fetch` (or `just sync`) first
 # if you want fresh ahead/behind counts against origin.
@@ -81,7 +83,7 @@ status_for() {
 }
 
 paths=()
-while IFS= read -r line; do paths+=("$line"); done < <(spork_clones)
+while IFS= read -r line; do paths+=("$line"); done < <(spork_checkouts)
 
 if (( ${#paths[@]} == 0 )); then
     echo "No clones of $ORIGIN_URL found under $BASE_DIR." >&2
@@ -199,10 +201,17 @@ done
 wait
 
 agent_width=5    # min for "AGENT" header
-declare -a name_cells=() branch_cells=() state_cells=() agent_cells=() age_cells=() last_epoch_cells=() session_cells=() pr_cells=()
+declare -a name_cells=() branch_cells=() branch_label_cells=() worktree_cells=() state_cells=() agent_cells=() age_cells=() last_epoch_cells=() session_cells=() pr_cells=()
 for i in "${!paths[@]}"; do
     name=$(basename "${paths[$i]}")
     branch="${branch_probes[$i]}"
+    # A worktree row answers to its parent clone in REP; the worktree's own
+    # folder rides along in BRANCH, so REP only ever names pool clones.
+    worktree=""
+    if parent=$(worktree_parent "${paths[$i]}"); then
+        worktree="$name"
+        name=$(basename "$parent")
+    fi
     state="${state_probes[$i]}"
     agent="${agent_probes[$i]}"
     last_epoch="${epoch_probes[$i]}"
@@ -254,6 +263,8 @@ for i in "${!paths[@]}"; do
 
     name_cells+=("$name")
     branch_cells+=("$branch")
+    branch_label_cells+=("${branch}${worktree:+ ($worktree)}")
+    worktree_cells+=("$worktree")
     state_cells+=("$state")
     agent_cells+=("$agent")
     age_cells+=("$age")
@@ -423,7 +434,7 @@ print_row() {
         "$agent_c" "$agent" "$c_reset" "$agent_tail" \
         "$ac" "$age" "$c_reset" "$age_tail" \
         "$pr_out" "$pr_tail" \
-        "${bc}${branch_cells[$i]}${c_reset}"
+        "${bc}${branch_label_cells[$i]}${c_reset}"
 }
 
 # Active clones first, then open ones (the grabbable answer) last.
@@ -431,9 +442,11 @@ for i in ${active_idx[@]+"${active_idx[@]}"}; do print_row "$i"; done
 for i in ${open_idx[@]+"${open_idx[@]}"}; do print_row "$i"; done
 
 # Reclaimable clones, for the footer's nudge (verdict rows only — occupied
-# or drifted ones already lost the merged state upstream).
+# or drifted ones already lost the merged state upstream). Worktrees are not
+# `just clean` targets, so a merged worktree row stays out of the nudge.
 merged_names=()
 for i in "${!paths[@]}"; do
+    [[ -n "${worktree_cells[$i]}" ]] && continue
     [[ "${state_cells[$i]}" == "merged" ]] && merged_names+=("${name_cells[$i]}")
 done
 

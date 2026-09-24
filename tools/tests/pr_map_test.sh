@@ -117,6 +117,12 @@ case "$log" in *"--head main"*) bad "trunk is never probed";; *) ok "trunk is ne
 case "$log" in *"--head feat/x"*) bad "open-mapped branch is not re-probed";; *) ok "open-mapped branch is not re-probed";; esac
 case "$out" in *merged*) ok "summary mentions merged count";; *) bad "summary mentions merged count (got [$out])";; esac
 
+# A worktree's branch is checked out in the pool too, so it gets probed.
+git -C "$WS/p1" worktree add -q -b wt-branch "$WS/p1-wt" 2>/dev/null
+: > "$STUB/gh.log"
+prmap >/dev/null
+case "$(cat "$STUB/gh.log")" in *"--head wt-branch"*) ok "worktree branch is probed";; *) bad "worktree branch is probed";; esac
+
 # ---------------------------------------------------------------------------
 echo
 echo "unit: origin_repo_slug / origin_web_url / pr_for_branch / pr_info_for_branch"
