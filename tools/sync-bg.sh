@@ -2,7 +2,7 @@
 # sync-bg.sh — background worker spawned after `just sync` prints status.
 #
 # Flow:
-#   1. Lock (atomic mkdir). Exit silently if another sync is running.
+#   1. Lock (kernel lock). Exit silently if another sync is running.
 #   2. Fetch the shared bare mirror once (single network download).
 #   3. In parallel, for each clone with a 'mirror' remote configured:
 #        - git fetch mirror (local; updates origin/* tracking refs)
@@ -22,11 +22,8 @@ set -uo pipefail
 # then captured and logged like any other fetch failure.
 export GIT_SSH_COMMAND="${GIT_SSH_COMMAND:-ssh} -o BatchMode=yes"
 
-if ! mkdir "$LOCK_DIR" 2>/dev/null; then
-    # Another sync is running. Exit silently.
-    exit 0
-fi
-trap 'rmdir "$LOCK_DIR" 2>/dev/null || true' EXIT
+exec 8>>"$RUNTIME_DIR/sync.flock" || exit 1
+lifecycle global || exit 0
 
 : > "$LOG_FILE"
 start_epoch=$(date +%s)
@@ -38,6 +35,11 @@ bash "$SPORK_DIR/tools/recover-tunnels.sh" >> "$LOG_FILE" 2>&1
 if [[ ! -d "$MIRROR_DIR" ]]; then
     echo "mirror not found at $MIRROR_DIR — run \`just sync-setup\` first" >> "$LOG_FILE"
     exit 0
+fi
+
+if [[ "$(git -C "$MIRROR_DIR" config --get-all remote.origin.url)" != "$ORIGIN_URL" ]]; then
+    echo "mirror: wrong or unavailable origin" >> "$LOG_FILE"
+    exit 1
 fi
 
 # Step 1: single network fetch.
@@ -69,13 +71,14 @@ while IFS= read -r line; do paths+=("$line"); done < <(spork_clones)
 # Return 0 on eventual fetch success, 1 on persistent failure.
 fetch_with_repair() {
     local path="$1" attempt fetch_err bad_ref repaired=0
-    for attempt in 1 2 3 4 5 6; do
+    for ((attempt=0; attempt<6; attempt++)); do
+        lifecycle fetch "$name" "$CLONE_KEY" mirror || { printf '%d|unavailable' "$repaired"; return 1; }
         if fetch_err=$(git -C "$path" fetch mirror --prune --quiet 2>&1); then
             printf '%d|%s' "$repaired" "$fetch_err"
             return 0
         fi
         bad_ref=$(printf '%s\n' "$fetch_err" | sed -n 's|^fatal: bad object \(refs/remotes/origin/.*\)$|\1|p' | head -1)
-        if [[ -z "$bad_ref" ]] || ! git -C "$path" update-ref -d "$bad_ref" 2>/dev/null; then
+        if [[ -z "$bad_ref" ]] || ! lifecycle fetch "$name" "$CLONE_KEY" mirror || ! git -C "$path" update-ref -d "$bad_ref" 2>/dev/null; then
             printf '%d|%s' "$repaired" "$fetch_err"
             return 1
         fi
@@ -95,6 +98,10 @@ sync_one() {
         return
     fi
 
+    if ! begin_clone "$name" syncing || clone_occupied "$path"; then
+        printf '%s: skipped (busy)\n' "$name"
+        return
+    fi
     if fetch_out=$(fetch_with_repair "$path"); then
         repaired="${fetch_out%%|*}"
     else
@@ -137,12 +144,22 @@ sync_one() {
     fi
 
     local before after reset_err
-    before=$(git -C "$path" rev-parse HEAD)
-    if ! reset_err=$(git -C "$path" reset --hard --quiet "origin/$TRUNK_BRANCH" 2>&1); then
+    before=$(git -C "$path" rev-parse HEAD) || return 1
+    local target
+    target=$(git -C "$path" rev-parse --verify "refs/remotes/origin/$TRUNK_BRANCH^{commit}") || return 1
+    if ! lifecycle reset "$name" "$CLONE_KEY" "$before" "$target"; then
+        printf '%s: fetched only (unavailable)\n' "$name"
+        return
+    fi
+    if ! reset_err=$(git -C "$path" reset --hard --quiet "$target" 2>&1); then
         printf '%s: failed: reset to origin: %s\n' "$name" "$(echo "$reset_err" | head -1)"
         return
     fi
-    after=$(git -C "$path" rev-parse HEAD)
+    after=$(git -C "$path" rev-parse HEAD) || return 1
+    lifecycle synced "$name" "$CLONE_KEY" "$target" || {
+        printf '%s: failed: could not verify sync\n' "$name"
+        return
+    }
 
     if [[ "$before" == "$after" ]]; then
         printf '%s: up to date%s\n' "$name" "$repair_note"
@@ -156,7 +173,7 @@ tmp_dir=$(mktemp -d)
 i=0
 for path in "${paths[@]}"; do
     out_file="$tmp_dir/$i"
-    sync_one "$path" > "$out_file" &
+    sync_one "$path" > "$out_file" 2>>"$LOG_FILE" &
     pids+=("$!")
     i=$((i + 1))
 done

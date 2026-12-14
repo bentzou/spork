@@ -106,18 +106,62 @@ jx () {
 clone borrows its git history from it. History lives on disk once, no
 matter how many clones you have. `just clone` needs no network and
 almost no disk. `just sync` downloads new commits once and hands them
-to every clone.
+to each eligible clone.
 
 ### Why full clones instead of worktrees?
 
-The pool layer — claiming, status, sessions, sync — doesn't care what
-a unit is made of. spork uses full clones because the isolation is
+Spork uses full clones because the isolation is
 simpler and more complete: worktrees share branches, config, and
 hooks, so several agents working at once collide, while a clone is a
 full, ordinary repo — whatever an agent does in one can't affect the
 others, and deleting the directory removes it entirely. And the
 shared mirror means this costs no more disk than worktrees would.
 A worktree backend may still be added later.
+
+### Clone safety and activity
+
+Pool commands need Python 3, Git, `ps` and `lsof`. Run them from the workspace
+root. A terminal, agent or server with its working directory in a clone or a
+subdirectory keeps it occupied. Named sessions can resume on a dirty tree or
+a feature branch, but even a parked shell blocks a new claim. Dedicated SQL
+tunnel groups can be closed only after checking for other occupants.
+
+Claim, release, clean, fetch, pull and sync coordinate through a kernel lock
+per clone. A worker skips or refuses a busy clone. Status shows `syncing`
+or `cleaning` while the worker holds its lock. Lock files under
+`.spork.local/runtime/locks/` and `sync.flock` stay on disk. Leave them in
+place. The OS releases a lock when its last holder exits, even after a crash.
+Claims are published as complete directories and checked by PID and process
+start time. A dead owner's claim can be replaced. A malformed claim needs
+inspection before the clone can be reused.
+
+Create `.spork.local/runtime/pins/p1` to protect p1 and remove the marker to
+unpin it. Create the `pins` directory first if needed. A pin blocks claiming,
+syncing and cleaning, including `--force`. An owner can still release a claim.
+Only full clones with their own `.git` directory and the configured origin
+are mutation targets. Missing process information, inconsistent Git state
+and uncertain identity stop maintenance. The locks coordinate Spork workers.
+An external program can still change files after the last check.
+
+Status and workers record observations in `.spork.local/runtime/activity/<name>`.
+The first observation of a clone or replacement starts a fresh baseline.
+Session activity includes claims, releases and observed transcript times.
+Workspace activity includes occupancy, branch and HEAD changes and edits
+to tracked or untracked files visible to Git. Ignored files and changes made
+and undone between observations are invisible. A successful sync records
+the resulting Git state without advancing activity. Status keeps AGE tied
+to the displayed session. Policy measures idle time from the latest of the
+baseline, session and workspace timestamps.
+
+Run `.spork/tools/policy.sh p1 86400` for a JSON preview with a one-day
+minimum idle time. It writes no activity or claims. Unknown age, a recent
+observation and linked worktrees prevent reclaim. A refusal returns a
+reason, and `snapshot-required` includes the checkout identity, HEAD, state
+fingerprint and idle seconds. This is a preview only. A future reclaim worker
+must acquire the same lock with `begin_clone`, run
+`lifecycle reclaim-plan NAME "$CLONE_KEY" SESSION_EPOCH MIN_IDLE_SECONDS`,
+create and verify a snapshot, then repeat the plan and check its identity,
+reason and state under that lock. No automatic reclaim or snapshot creation runs today.
 
 ## Config
 

@@ -46,6 +46,22 @@ if [[ ! -d "$path" || "$url" != "$ORIGIN_URL" ]]; then
     exit 1
 fi
 
+begin_clone "$name" cleaning || exit 1
+
+# Keep one gate for every destructive Git step. Scope this wrapper to clean
+# itself so POST_CLONE and any commands it starts get ordinary Git behavior.
+git() {
+    [[ "$1" == -C && "$2" == "$path" ]] || exit 1
+    case "$3" in
+        status|rev-parse|rev-list|symbolic-ref) ;;
+        checkout|reset|clean)
+            lifecycle clean "$name" "$CLONE_KEY" "$force" "$3" "$base" "$target" || exit 1
+            ;;
+        *) echo "Unexpected Git command during clean: $3" >&2; exit 1 ;;
+    esac
+    command git --no-optional-locks "$@"
+}
+
 # A repo that can't even report status can't be surgically cleaned.
 if ! git -C "$path" status --porcelain >/dev/null 2>&1; then
     echo "$name is broken — git can't read it, so cleaning can't fix it." >&2
@@ -59,12 +75,20 @@ if claim_live "$name"; then
     exit 1
 fi
 
+# Resolve local trunk explicitly. Never let checkout guess a remote branch.
+if ! git -C "$path" rev-parse --verify --quiet "refs/heads/$TRUNK_BRANCH^{commit}" >/dev/null; then
+    echo "Could not switch $name to $TRUNK_BRANCH. Check the local trunk branch. $name is unchanged." >&2
+    exit 1
+fi
+
 # Reset target: origin's tracking ref when the clone has one, else the local
 # trunk tip (a clone that's never fetched still comes back to a clean tree).
 base="refs/heads/$TRUNK_BRANCH"
 if git -C "$path" rev-parse -q --verify "refs/remotes/origin/$TRUNK_BRANCH" >/dev/null 2>&1; then
     base="refs/remotes/origin/$TRUNK_BRANCH"
 fi
+
+target=$(git -C "$path" rev-parse --verify "$base^{commit}") || exit 1
 
 # Loss guard: preserve uncommitted work. On trunk, remote wins over local
 # commits. From another branch, retain the unpushed-trunk guard because that
@@ -104,6 +128,10 @@ if (( full )); then
 else
     git -C "$path" clean -fdq
 fi
+
+clean_result=$?
+unset -f git
+(( clean_result == 0 )) || exit 1
 
 if (( full )) && [[ -n "${POST_CLONE:-}" ]]; then
     echo "Running POST_CLONE: $POST_CLONE"

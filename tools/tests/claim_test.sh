@@ -224,15 +224,15 @@ g=$(tool pick-ready.sh 2>/dev/null); check "pick-ready finds nothing either" "" 
 sweep
 g=$(tool pick-ready.sh); check "sweep cleared -> p1 pickable again" "$WS/p1" "$g"
 
-echo "integration: claim-one refuses a live claude, tolerates a bare shell"
+echo "integration: claim-one refuses a live claude, refuses a bare shell"
 make_workspace 2
 sweep claude "$WS/p1"
 out=$(tool claim-one.sh p1 "$(live_pid)" 2>&1); rc=$?
 check "hand-launched claude -> refused" 1 "$rc"
 case "$out" in *"in use"*) ok "refusal explains why";; *) bad "refusal explains why (got [$out])";; esac
-# A bare terminal parked in the clone is fine — it may well be the caller.
+# Manual terminals protect targeted claims too.
 sweep zsh "$WS/p2"
-c=$(tool claim-one.sh p2 "$(live_pid)"); check "bare shell -> allowed" "$WS/p2" "$c"
+tool claim-one.sh p2 "$(live_pid)" 2>/dev/null; check "bare shell -> refused" 1 "$?"
 sweep
 
 # ---------------------------------------------------------------------------

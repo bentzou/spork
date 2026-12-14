@@ -13,7 +13,7 @@ set -uo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/_lib.sh"
 
 while IFS= read -r path; do
-    if is_ready "$path" && ! clone_occupied "$path"; then
+    if is_ready "$path" && ! clone_occupied "$path" && lifecycle pick "$(basename "$path")" 2>/dev/null; then
         printf '%s\n' "${path%/}"
         exit 0
     fi
