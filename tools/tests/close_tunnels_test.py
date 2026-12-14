@@ -75,12 +75,10 @@ class TunnelTests(unittest.TestCase):
     def test_agent_blocks_automatic_recovery(self):
         rows = {100: (1, 100, os.getuid(), COMMAND),
                 101: (1, 101, os.getuid(), "claude")}
-        def run(args, **kwargs):
-            if args[0] == "pgrep":
-                return subprocess.CompletedProcess(args, 0, "101\n")
-            return subprocess.CompletedProcess(args, 0, "n/private/tmp/p1\n")
-        with patch.object(tunnels.subprocess, "run", side_effect=run):
-            self.assertTrue(tunnels.other_occupants("/private/tmp/p1", rows))
+        root = Path("/private/tmp/p1")
+        for cmd in ("claude", "node", "custom-server"):
+            self.assertTrue(tunnels.other_occupants(root, rows, [(cmd, str(root), "101")]))
+        self.assertFalse(tunnels.other_occupants(root, rows, [("bash", str(root), "100")]))
 
     def test_narrow_wrapper(self):
         self.assertIsNotNone(tunnels.WRAPPER.fullmatch(COMMAND))

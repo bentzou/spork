@@ -10,7 +10,7 @@
 #   └── <clones>/
 #
 # Exports: SPORK_DIR BASE_DIR LOCAL_DIR RUNTIME_DIR MIRROR_DIR LOG_FILE
-#          LOCK_DIR CLAIMS_DIR ORIGIN_URL TRUNK_BRANCH CLONE_PREFIX
+#          CLAIMS_DIR ORIGIN_URL TRUNK_BRANCH CLONE_PREFIX
 # Provides: spork_clones — echoes each subdir of BASE_DIR whose
 #           remote.origin.url matches ORIGIN_URL (one absolute path per line,
 #           trailing slash).
@@ -34,7 +34,6 @@ MIRROR_DIR="$RUNTIME_DIR/mirror.git"
 # shellcheck disable=SC2034
 LOG_FILE="$RUNTIME_DIR/sync.log"
 # shellcheck disable=SC2034
-LOCK_DIR="$RUNTIME_DIR/sync.lock"
 CLAIMS_DIR="$RUNTIME_DIR/claims"
 # Where agent CLIs store session logs. Overridable so the session readers below
 # can be tested against fixture roots.
@@ -136,7 +135,7 @@ is_ready() {
     branch=$(git -C "$path" rev-parse --abbrev-ref HEAD 2>/dev/null || echo "?")
     [[ "$branch" == "$TRUNK_BRANCH" ]] || return 1
 
-    dirty_count=$(git -C "$path" status --porcelain 2>/dev/null | wc -l | tr -d ' ')
+    dirty_count=$(git --no-optional-locks -C "$path" status --porcelain 2>/dev/null | wc -l | tr -d ' ') || return 1
     (( dirty_count == 0 )) || return 1
 
     ahead=0
@@ -272,8 +271,8 @@ spork_procs() {
 # from clone subdirectories). With [command], only processes swept under that
 # name count — e.g. `proc_attached "$p" claude`: is a claude running here?
 proc_attached() {
-    local path="${1%/}" want="${2:-}" cmd cwd
-    while IFS=$'\t' read -r cmd cwd; do
+    local path="${1%/}" want="${2:-}" cmd cwd _pid
+    while IFS=$'\t' read -r cmd cwd _pid; do
         [[ -n "$cwd" ]] || continue
         [[ -n "$want" && "$cmd" != "$want" ]] && continue
         [[ "$cwd" == "$path" || "$cwd" == "$path"/* ]] && return 0
@@ -286,7 +285,7 @@ proc_attached() {
 # A "claim" marks a clone as in use by a live session, so two near-simultaneous
 # `jc`/`just claude` invocations can't both grab the same ready clone. A claim
 # is the directory CLAIMS_DIR/<clone-name>, holding a `pid` file with the
-# owning process. mkdir is atomic, so it doubles as the race-winning lock.
+# owning process. Publish the directory atomically under the clone lock.
 # (Process detection above can't replace this: an lsof snapshot has a wide
 # check-to-launch window, so two concurrent grabs would both see "free".)
 #
@@ -343,7 +342,8 @@ claim_live() {
     stored_start=""
     read -r stored_start 2>/dev/null < "$CLAIMS_DIR/$name/start" || true
     [[ -z "$stored_start" ]] && return 0
-    [[ "$(pid_start_time "$owner")" == "$stored_start" ]]
+    local current; current=$(pid_start_time "$owner")
+    [[ -z "$current" || "$current" == "$stored_start" ]]
 }
 
 # True if a clone path is occupied: a live claim (intent) OR a watched
@@ -354,38 +354,32 @@ clone_occupied() {
     proc_attached "$path"
 }
 
-# Atomically claim <clone-name> for <pid>. Succeeds (0) if the clone was free
-# or held only a stale claim; fails (1) if a live owner already holds it.
-try_claim() {
-    local name="$1" pid="$2" agent="${3:-claude}" d start
-    d="$CLAIMS_DIR/$name"
-    mkdir -p "$CLAIMS_DIR"
-    start=$(pid_start_time "$pid")
-    if mkdir "$d" 2>/dev/null; then
-        printf '%s\n' "$pid" > "$d/pid"
-        printf '%s\n' "$agent" > "$d/agent"
-        printf '%s\n' "$start" > "$d/start"
-        return 0
-    fi
-    # Directory exists: live owner blocks us; a dead owner is reclaimable.
-    claim_live "$name" && return 1
-    printf '%s\n' "$pid" > "$d/pid"
-    printf '%s\n' "$agent" > "$d/agent"
-    printf '%s\n' "$start" > "$d/start"
-    return 0
+# Never trust a cached negative process sweep for mutation. A positive
+# observation can still veto a claim, including during session startup.
+lifecycle() {
+    ORIGIN_URL="$ORIGIN_URL" TRUNK_BRANCH="$TRUNK_BRANCH" SPORK_LIVE_COMMANDS="$SPORK_LIVE_COMMANDS" \
+        python3 "$SPORK_DIR/tools/lifecycle.py" "$BASE_DIR" "$@"
 }
 
-# Release <clone-name> if <pid> owns it (or the owner is already dead). Refuses
-# to remove a claim held by a different live process, so a late release can't
-# clobber a clone someone else has since reclaimed.
+# Use only in a single-clone worker (or a subshell). FD 9 stays open for
+# the lifetime of the worker, including across child Git processes.
+begin_clone() {
+    local name="$1"
+    [[ -n "$name" && "$name" != .* && "$name" != */* ]] || return 1
+    mkdir -p "$RUNTIME_DIR/locks" || return 1
+    exec 9>>"$RUNTIME_DIR/locks/$name" || return 1
+    CLONE_KEY=$(lifecycle begin "$name" "$2") || return 1
+    export CLONE_KEY ORIGIN_URL TRUNK_BRANCH SPORK_LIVE_COMMANDS
+}
+
+try_claim() {
+    local name="$1"
+    proc_attached "$BASE_DIR/$name" && return 1
+    lifecycle "${4:-target}" "$name" "$2" "${3:-claude}"
+}
+
 release_claim() {
-    local name="$1" pid="$2" owner
-    [[ -n "$name" ]] || return 1
-    owner=$(claim_owner "$name")
-    if [[ -n "$owner" && "$owner" != "$pid" ]] && kill -0 "$owner" 2>/dev/null; then
-        return 1
-    fi
-    rm -rf "${CLAIMS_DIR:?}/$name"
+    lifecycle release "$1" "$2"
 }
 
 # Render a non-negative duration in seconds as a compact relative age

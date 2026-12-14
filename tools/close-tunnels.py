@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Close dedicated gcloud SQL tunnel terminal groups inside one clone."""
 
+import json
 import os
+from pathlib import Path
 import re
 import signal
 import subprocess
@@ -65,37 +67,17 @@ def inside(pid, path):
     )
 
 
-def other_occupants(path, rows):
-    """Use Spork's watched process names, excluding verified tunnel groups."""
+def other_occupants(root, rows, processes):
+    """Exclude only members of a freshly verified dedicated tunnel group."""
     groups = {pid for pid in rows if dedicated(pid, rows)}
-    for command in os.environ.get("SPORK_LIVE_COMMANDS", "claude codex zsh bash fish").split():
-        result = subprocess.run(
-            ["pgrep", "-x", "-u", str(os.getuid()), command],
-            capture_output=True, text=True,
-        )
-        if result.returncode not in (0, 1):
-            raise RuntimeError("Cannot inspect live occupants")
-        for value in result.stdout.split():
-            pid = int(value)
-            if pid in rows and rows[pid][1] in groups:
-                continue
-            cwd = subprocess.run(
-                ["lsof", "-a", "-d", "cwd", "-p", str(pid), "-Fn"],
-                capture_output=True, text=True,
-            )
-            names = [os.path.realpath(line[1:]) for line in cwd.stdout.splitlines()
-                     if line.startswith("n")]
-            if cwd.returncode != 0 or not names:
-                # A disappearing process is fine; an unreadable live one isn't.
-                if pid in snapshot():
-                    raise RuntimeError("Cannot inspect an occupant's working directory")
-                continue
-            if any(name == path or name.startswith(path + os.sep) for name in names):
+    for _, cwd, pid in processes:
+        if Path(cwd) == root or root in Path(cwd).parents:
+            if int(pid) not in rows or rows[int(pid)][1] not in groups:
                 return True
     return False
 
 
-def close(path, only_occupant=False):
+def close(path, guard=None):
     path = os.path.realpath(path)
     closed = []
     for pid, row in snapshot().items():
@@ -104,8 +86,11 @@ def close(path, only_occupant=False):
         current = snapshot()
         if current.get(pid) != row or not dedicated(pid, current):
             continue
-        if only_occupant and other_occupants(path, current):
-            return
+        if guard:
+            guard(current)
+            current = snapshot()
+            if current.get(pid) != row or not dedicated(pid, current) or not inside(pid, path):
+                continue
         try:
             os.killpg(pid, signal.SIGTERM)
         except ProcessLookupError:
@@ -121,7 +106,18 @@ def close(path, only_occupant=False):
 
 
 if __name__ == "__main__":
+    sys.dont_write_bytecode = True
+    from lifecycle import Clone, Refused, processes, require
+
+    def guard(rows):
+        root = Path(sys.argv[1]).resolve()
+        clone = Clone(root.parent, root.name)
+        require(not other_occupants(root, rows, processes()), "in use")
+        clone.verify_lock(json.loads(os.environ["CLONE_KEY"]))
+        clone.inspect()
+        require(not clone.owner() and not clone.pinned(), "claimed or pinned")
+
     try:
-        close(sys.argv[1], only_occupant="--only-occupant" in sys.argv[2:])
-    except (OSError, subprocess.SubprocessError, RuntimeError) as error:
+        close(sys.argv[1], guard=guard)
+    except (OSError, subprocess.SubprocessError, RuntimeError, Refused, KeyError, ValueError) as error:
         sys.exit(f"Cannot safely close tunnels: {error}")

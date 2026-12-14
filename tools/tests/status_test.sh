@@ -463,7 +463,7 @@ echo "status: multibyte placeholder cells keep the BRANCH column aligned"
 make_workspace 2
 
 # Unit level: the shared helper pads by character count.
-pad_tail_of() { ( cd "$WS" && . ./.spork/tools/_lib.sh && pad_tail t "$1" "$2" && printf '%s' "${#t}" ); }
+pad_tail_of() { local t=""; ( cd "$WS" && . ./.spork/tools/_lib.sh && pad_tail t "$1" "$2" && printf '%s' "${#t}" ); }
 check "pad_tail pads the em dash by characters" "2" "$(pad_tail_of 3 '—')"
 check "pad_tail matches ASCII of equal width"   "2" "$(pad_tail_of 3 'x')"
 check "pad_tail clamps overflow to zero"        "0" "$(pad_tail_of 3 'wide-cell')"
@@ -487,13 +487,15 @@ echo "status: exits 0 whichever footer branch renders"
 # the whole script when there was no nudge, making `just sync` report a
 # phantom recipe failure.
 make_workspace 1
-mkdir -p "$WS/.spork.local/runtime/sync.lock"
+mkdir -p "$WS/.spork.local/runtime"
+exec 8>>"$WS/.spork.local/runtime/sync.flock"
+python3 -c 'import fcntl; fcntl.flock(8, fcntl.LOCK_EX)'
 status >/dev/null
 check "sync lock + no nudge exits 0" "0" "$?"
 out=$(status)
 check "footer still says syncing" "1" "$(grep -c 'syncing in background' <<<"$out")"
 
-rmdir "$WS/.spork.local/runtime/sync.lock"
+exec 8>&-
 status >/dev/null
 check "no lock, no last-sync exits 0" "0" "$?"
 

@@ -24,7 +24,7 @@ status_for() {
     # the repo can't read its objects (bad alternates, missing HEAD object,
     # corrupted store): surface that as `broken` rather than silently
     # reporting clean.
-    if ! porcelain=$(git -C "$path" status --porcelain=v2 --branch 2>/dev/null); then
+    if ! porcelain=$(git --no-optional-locks -C "$path" status --porcelain=v2 --branch --untracked-files=normal --ignore-submodules=none 2>/dev/null); then
         echo "?|broken"
         return
     fi
@@ -98,21 +98,12 @@ age_width=3      # min for "AGE" header
 pr_width=2       # min for "PR" header
 now=$(date +%s)
 
-# Clone probes are independent and dominated by syscalls, so run them in
-# parallel. A worker checks git first and only scans session history when that
-# row is non-open; open rows intentionally hide AGE/AGENT/SESSION. This keeps
-# git and useful session work overlapped without scanning histories whose
-# results would immediately be discarded.
+# Keep activity for open rows too, even though their session cells are blank.
 emit_clone() {
-    # Five newline-delimited fields: branch, state, agent, epoch, title.
     local path="$1" info state session_info session_rest
     info=$(status_for "$path")
     state="${info#*|}"
-    if [[ "$state" == "open" ]]; then
-        session_info="||"
-    else
-        session_info=$(spork_newest_session "$path")
-    fi
+    session_info=$(spork_newest_session "$path")
     session_rest="${session_info#*|}"
     printf '%s\n%s\n%s\n%s\n%s\n' \
         "${info%%|*}" "$state" "${session_info%%|*}" \
@@ -127,11 +118,17 @@ trap 'rm -rf "$tmp"' EXIT
 spork_session_inventory_build "$tmp/sessions" "${paths[@]}"
 export SPORK_SESSION_INVENTORY_FILE="$tmp/sessions"
 
-# The process sweep (pgrep+lsof) runs as one more background job alongside
+# The process sweep (ps+lsof) runs as one more background job alongside
 # the per-clone workers — occupancy isn't needed until render time, so its
 # latency hides under theirs. spork_procs just prints the cached sweep when
 # a caller (or test) pre-loaded one.
-spork_procs >"$tmp/procs" &
+(
+    if [[ "${SPORK_PROC_SWEEP_LOADED:-0}" == 1 ]]; then
+        spork_procs
+    else
+        lifecycle processes || touch "$tmp/unknown"
+    fi
+) >"$tmp/procs" &
 
 for i in "${!paths[@]}"; do
     emit_clone "${paths[$i]}" >"$tmp/$i" &
@@ -145,9 +142,8 @@ SPORK_PROC_SWEEP=$(cat "$tmp/procs")
 # shellcheck disable=SC2034
 SPORK_PROC_SWEEP_LOADED=1
 
-# Overlay occupancy after the process sweep. A live claim/process can turn an
-# otherwise-open git row into in-use; those rare rows need the session probe
-# their worker skipped, so launch just those as a small fallback batch.
+# Overlay occupancy after the process sweep. Run the lifecycle probes in
+# parallel with any occupant-specific session lookups.
 #
 # SESSION/AGE on an occupied row must describe the occupant's own session, not
 # merely the clone's newest transcript: a freshly launched agent may not have
@@ -160,8 +156,6 @@ SPORK_PROC_SWEEP_LOADED=1
 declare -a branch_probes=() state_probes=() agent_probes=() epoch_probes=() session_probes=() live_agent_probes=()
 for i in "${!paths[@]}"; do
     { IFS= read -r branch; IFS= read -r state; IFS= read -r agent; IFS= read -r last_epoch; IFS= read -r session; } < "$tmp/$i"
-    was_open=0
-    [[ "$state" == "open" ]] && was_open=1
     live_agent="" claim_ts=""
     if [[ "$state" != "broken" ]] && clone_occupied "${paths[$i]}"; then
         state="in use"
@@ -179,6 +173,13 @@ for i in "${!paths[@]}"; do
             done
         fi
     fi
+    occupied=0
+    [[ "$state" == "in use" ]] && occupied=1
+    if [[ -d "${paths[$i]%/}/.git" && "$state" != broken ]]; then
+        (
+            lifecycle status "$(basename "${paths[$i]}")" "${last_epoch:-0}" "$occupied" 2>/dev/null || echo unknown
+        ) >"$tmp/$i.overlay" &
+    fi
     branch_probes+=("$branch")
     state_probes+=("$state")
     agent_probes+=("$agent")
@@ -189,10 +190,6 @@ for i in "${!paths[@]}"; do
         if [[ -n "$claim_ts" || ( -n "$live_agent" && "$live_agent" != "$agent" ) ]]; then
             spork_occupant_session "${paths[$i]}" "$live_agent" "$claim_ts" \
                 >"$tmp/$i.late-session" &
-        elif (( was_open )); then
-            # Occupied by an unidentified process and the worker skipped its
-            # probe: fall back to the clone's newest session, unattributed.
-            spork_newest_session "${paths[$i]}" >"$tmp/$i.late-session" &
         fi
     fi
 done
@@ -204,6 +201,14 @@ for i in "${!paths[@]}"; do
     name=$(basename "${paths[$i]}")
     branch="${branch_probes[$i]}"
     state="${state_probes[$i]}"
+    if [[ -f "$tmp/$i.overlay" ]]; then
+        overlay=$(<"$tmp/$i.overlay")
+        if [[ -n "$overlay" ]]; then
+            state="${overlay%%|*}"
+        elif [[ -e "$tmp/unknown" ]]; then
+            state=unknown
+        fi
+    fi
     agent="${agent_probes[$i]}"
     last_epoch="${epoch_probes[$i]}"
     session="${session_probes[$i]}"
@@ -481,9 +486,9 @@ print_footer() {
         note="${#merged_names[@]} merged ($joined) — \`just clean <name>\` reclaims them"
     fi
 
-    if [[ -d "$LOCK_DIR" ]]; then
+    if lifecycle syncing; then
         local started elapsed rel
-        started=$(stat -f %B "$LOCK_DIR" 2>/dev/null || echo 0)
+        started=$(stat -f %m "$RUNTIME_DIR/sync.flock" 2>/dev/null || echo 0)
         if (( started > 0 )); then
             elapsed=$(( $(date +%s) - started ))
             rel=$(format_relative "$elapsed")

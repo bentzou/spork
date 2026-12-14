@@ -5,7 +5,7 @@
 #
 # Walks clones in workspace order and grabs the first that is ready (on trunk,
 # clean, in sync) and not already held by a live claim. The grab is atomic
-# (mkdir), so concurrent `jc`/`just claude` invocations land on different
+# (per-clone lock), so concurrent `jc`/`just claude` invocations land on different
 # clones instead of all piling into the first ready one.
 #
 # OWNER_PID is the process whose liveness keeps the claim held — pass the shell
@@ -32,7 +32,7 @@ while IFS= read -r path; do
     # too before racing for the claim (see "Live-process detection" in _lib).
     clone_occupied "$path" && continue
     name=$(basename "${path%/}")
-    if try_claim "$name" "$owner" "$agent"; then
+    if try_claim "$name" "$owner" "$agent" claim 2>/dev/null; then
         printf '%s\n' "${path%/}"
         exit 0
     fi

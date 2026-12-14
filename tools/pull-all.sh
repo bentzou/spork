@@ -3,7 +3,7 @@
 #
 # Default: git pull --ff-only on each clone on $TRUNK_BRANCH with a clean tree.
 #          Prints one line per repo: updated | up to date | skipped: <reason> | failed: <reason>
-# --fetch-only: git fetch every clone (no merge, no skip rules).
+# --fetch-only: git fetch eligible clones without merging.
 #
 # Usage:
 #   pull-all.sh
@@ -25,6 +25,12 @@ done
 process() {
     local path="$1"
 
+    local name
+    name=$(basename "$path")
+    if ! begin_clone "$name" syncing || ! lifecycle fetch "$name" "$CLONE_KEY"; then
+        echo "skipped: unavailable"
+        return
+    fi
     if (( FETCH_ONLY )); then
         if git -C "$path" fetch --quiet >/dev/null 2>&1; then
             echo "fetched"
@@ -47,13 +53,18 @@ process() {
     fi
 
     before=$(git -C "$path" rev-parse HEAD)
-    if ! err=$(git -C "$path" pull --ff-only --quiet 2>&1); then
+    if ! git -C "$path" fetch --quiet || ! lifecycle pull "$name" "$CLONE_KEY"; then
+        echo "skipped: fetch failed or unavailable"
+        return
+    fi
+    if ! err=$(git -C "$path" merge --ff-only --quiet '@{upstream}' 2>&1); then
         err=$(echo "$err" | head -1)
         echo "failed: ${err:-pull failed}"
         return
     fi
     after=$(git -C "$path" rev-parse HEAD)
 
+    lifecycle synced "$name" "$CLONE_KEY" "$after" || { echo "failed: verification"; return; }
     if [[ "$before" == "$after" ]]; then
         echo "up to date"
     else
