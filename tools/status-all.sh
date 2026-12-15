@@ -5,6 +5,12 @@
 # if you want fresh ahead/behind counts against origin.
 
 set -uo pipefail
+export SPORK_READ_ONLY=1 GIT_NO_LAZY_FETCH=1 GIT_OPTIONAL_LOCKS=0 GIT_NO_REPLACE_OBJECTS=1
+if (( $# > 1 )) || [[ -n "${1:-}" && "$1" != --all ]]; then
+    echo "usage: just status [--all]" >&2
+    exit 2
+fi
+show_all=${1:-}
 # shellcheck source=_lib.sh
 . "$(dirname "${BASH_SOURCE[0]}")/_lib.sh"
 
@@ -14,77 +20,14 @@ set -uo pipefail
 # is last, so this only bounds row length — it never affects other columns.
 SESSION_MAX=56
 
-status_for() {
-    local path="$1"
-    local branch="?" oid="" ahead=0 behind=0 dirty_count=0 state line porcelain
-
-    # One `git status --porcelain=v2 --branch` answers everything the verdict
-    # needs — branch, ahead/behind vs a configured upstream, and the dirty
-    # list — in a single fork (it used to take four). It exits non-zero when
-    # the repo can't read its objects (bad alternates, missing HEAD object,
-    # corrupted store): surface that as `broken` rather than silently
-    # reporting clean.
-    if ! porcelain=$(git --no-optional-locks -C "$path" status --porcelain=v2 --branch --untracked-files=normal --ignore-submodules=none 2>/dev/null); then
-        echo "?|broken"
-        return
-    fi
-    # Header lines start with '#'; every other non-empty line is one
-    # changed/untracked entry. `branch.ab +A -B` appears only when an
-    # upstream is configured — absent means nothing to compare, i.e. in sync.
-    while IFS= read -r line; do
-        case "$line" in
-            "# branch.oid "*)  oid="${line#\# branch.oid }" ;;
-            "# branch.head "*) branch="${line#\# branch.head }" ;;
-            "# branch.ab "*)   line="${line#\# branch.ab }"
-                               ahead="${line%% *}";  ahead="${ahead#+}"
-                               behind="${line##* }"; behind="${behind#-}" ;;
-            "#"*) ;;
-            ?*)   (( dirty_count++ )) ;;
-        esac
-    done <<<"$porcelain"
-    [[ "$branch" == "(detached)" ]] && branch="HEAD"
-
-    # STATE answers one question: can I pick this clone up right now, and if
-    # not, why? One verdict with a clear precedence:
-    #   broken  — git can't read the repo (returned above; trumps everything)
-    #   in use  — someone is in it (overlaid by the parent at render time,
-    #             where the process sweep has finished; overrides git state)
-    #   merged  — the branch's PR landed and the local tip IS the commit
-    #             GitHub merged (clean tree): nothing here exists only here,
-    #             so `just clean` reclaims it safely
-    #   parked  — human work blocks a clean pickup: off trunk and/or dirty
-    #             tree (parked on trunk implies the latter)
-    #   pull/push — on trunk, clean, but behind/ahead of upstream
-    #   open    — trunk, clean, in sync, nobody in it → what `jc` hands you
-    #
-    # The merged verdict compares the tip to the merged PR's headRefOid (from
-    # the sync-time cache) rather than asking git about ancestry — squash
-    # merges never make the branch an ancestor of trunk, and a reused branch
-    # with new commits moves the tip off the oid. Either way the comparison
-    # only says merged when the branch is exactly what GitHub absorbed.
-    if [[ "$branch" != "$TRUNK_BRANCH" ]] || (( dirty_count > 0 )); then
-        state="parked"
-        if [[ "$branch" != "$TRUNK_BRANCH" && -n "$oid" ]] && (( dirty_count == 0 )); then
-            local pr_rest
-            pr_rest=$(pr_info_for_branch "$branch"); pr_rest="${pr_rest#*|}"
-            [[ "$pr_rest" == "merged|$oid" ]] && state="merged"
-        fi
-    elif (( behind > 0 )); then
-        state="pull"
-    elif (( ahead > 0 )); then
-        state="push"
-    else
-        state="open"
-    fi
-
-    echo "${branch}|${state}"
-}
-
+# Newer workspace libraries separate pool clones from all checkouts.
 paths=()
-while IFS= read -r line; do paths+=("$line"); done < <(spork_clones)
+while IFS= read -r line; do
+    [[ -L "${line%/}" ]] || paths+=("$line")
+done < <(if declare -F spork_checkouts >/dev/null; then spork_checkouts; else spork_clones; fi)
 
 if (( ${#paths[@]} == 0 )); then
-    echo "No clones of $ORIGIN_URL found under $BASE_DIR." >&2
+    echo "0 open · 0 in use · 0 parked · 0 reclaimable"
     exit 0
 fi
 
@@ -98,17 +41,8 @@ age_width=3      # min for "AGE" header
 pr_width=2       # min for "PR" header
 now=$(date +%s)
 
-# Keep activity for open rows too, even though their session cells are blank.
-emit_clone() {
-    local path="$1" info state session_info session_rest
-    info=$(status_for "$path")
-    state="${info#*|}"
-    session_info=$(spork_newest_session "$path")
-    session_rest="${session_info#*|}"
-    printf '%s\n%s\n%s\n%s\n%s\n' \
-        "${info%%|*}" "$state" "${session_info%%|*}" \
-        "${session_rest%%|*}" "${session_rest#*|}"
-}
+reason_width=6
+export ORIGIN_URL TRUNK_BRANCH
 
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/spork-status.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
@@ -131,7 +65,7 @@ export SPORK_SESSION_INVENTORY_FILE="$tmp/sessions"
 ) >"$tmp/procs" &
 
 for i in "${!paths[@]}"; do
-    emit_clone "${paths[$i]}" >"$tmp/$i" &
+    spork_newest_session "${paths[$i]}" >"$tmp/$i" &
 done
 wait
 
@@ -153,12 +87,18 @@ SPORK_PROC_SWEEP_LOADED=1
 # taken right before the agent launches, so only post-claim activity is the
 # occupant's (spork_occupant_session). Process-only occupancy has no claim
 # time, so it degrades to scoping by the observed agent alone.
-declare -a branch_probes=() state_probes=() agent_probes=() epoch_probes=() session_probes=() live_agent_probes=()
+declare -a agent_probes=() epoch_probes=() session_probes=() live_agent_probes=()
 for i in "${!paths[@]}"; do
-    { IFS= read -r branch; IFS= read -r state; IFS= read -r agent; IFS= read -r last_epoch; IFS= read -r session; } < "$tmp/$i"
+    session_info=$(<"$tmp/$i")
+    agent="${session_info%%|*}"
+    session_rest="${session_info#*|}"
+    last_epoch="${session_rest%%|*}"
+    session="${session_rest#*|}"
+    occupied=0
+    [[ -e "$tmp/unknown" ]] && occupied='?'
     live_agent="" claim_ts=""
-    if [[ "$state" != "broken" ]] && clone_occupied "${paths[$i]}"; then
-        state="in use"
+    if clone_occupied "${paths[$i]}"; then
+        occupied=1
         clone_name=$(basename "${paths[$i]}")
         # The claim only speaks for the occupant while its owner lives — a
         # stale claim beside a live process describes whoever left, not
@@ -173,20 +113,13 @@ for i in "${!paths[@]}"; do
             done
         fi
     fi
-    occupied=0
-    [[ "$state" == "in use" ]] && occupied=1
-    if [[ -d "${paths[$i]%/}/.git" && "$state" != broken ]]; then
-        (
-            lifecycle status "$(basename "${paths[$i]}")" "${last_epoch:-0}" "$occupied" 2>/dev/null || echo unknown
-        ) >"$tmp/$i.overlay" &
-    fi
-    branch_probes+=("$branch")
-    state_probes+=("$state")
+    python3 -B "$SPORK_DIR/tools/status.py" "$BASE_DIR" "$(basename "${paths[$i]}")" \
+        "${last_epoch:-0}" "$occupied" >"$tmp/$i.status" 2>/dev/null &
     agent_probes+=("$agent")
     epoch_probes+=("$last_epoch")
     session_probes+=("$session")
     live_agent_probes+=("$live_agent")
-    if [[ "$state" == "in use" ]]; then
+    if [[ "$occupied" == 1 ]]; then
         if [[ -n "$claim_ts" || ( -n "$live_agent" && "$live_agent" != "$agent" ) ]]; then
             spork_occupant_session "${paths[$i]}" "$live_agent" "$claim_ts" \
                 >"$tmp/$i.late-session" &
@@ -195,20 +128,39 @@ for i in "${!paths[@]}"; do
 done
 wait
 
+active_idx=() open_idx=() linked_idx=() reason_cells=()
+in_use=0 parked=0 reclaimable=0 working=0
 agent_width=5    # min for "AGENT" header
 declare -a name_cells=() branch_cells=() state_cells=() agent_cells=() age_cells=() last_epoch_cells=() session_cells=() pr_cells=()
 for i in "${!paths[@]}"; do
     name=$(basename "${paths[$i]}")
-    branch="${branch_probes[$i]}"
-    state="${state_probes[$i]}"
-    if [[ -f "$tmp/$i.overlay" ]]; then
-        overlay=$(<"$tmp/$i.overlay")
-        if [[ -n "$overlay" ]]; then
-            state="${overlay%%|*}"
-        elif [[ -e "$tmp/unknown" ]]; then
-            state=unknown
-        fi
+    {
+        IFS= read -r branch
+        IFS= read -r state
+        IFS= read -r reason
+        IFS= read -r parent
+    } < "$tmp/$i.status"
+    if [[ -z "$state" ]]; then
+        state=unknown
+        reason="probe unavailable"
     fi
+    ref="$branch"
+    if [[ -f "${paths[$i]}.git" ]]; then
+        linked_idx+=("$i")
+        branch+=" ($name)"
+        name=${parent:-?}
+    else
+        case "$state" in
+            open) open_idx+=("$i");;
+            "in use") ((in_use++));;
+            merged|reclaimable) ((reclaimable++));;
+            syncing|cleaning|reclaiming|restoring|archiving|busy) ((working++));;
+            *) ((parked++));;
+        esac
+        [[ "$state" == open ]] || active_idx+=("$i")
+    fi
+    reason_cells+=("$reason")
+    (( ${#reason} > reason_width )) && reason_width=${#reason}
     agent="${agent_probes[$i]}"
     last_epoch="${epoch_probes[$i]}"
     session="${session_probes[$i]}"
@@ -250,7 +202,7 @@ for i in "${!paths[@]}"; do
     # one, GitHub's merge shape): the *fact* that the PR landed, shown even
     # when new commits keep the row parked. STATE carries the verdict.
     pr=""
-    pr_info=$(pr_info_for_branch "$branch")
+    pr_info=$(pr_info_for_branch "$ref")
     if [[ -n "$pr_info" ]]; then
         pr="#${pr_info%%|*}"
         pr_rest="${pr_info#*|}"
@@ -282,25 +234,17 @@ if [[ -t 1 ]]; then
     c_head=$'\033[2m'
     c_head_reset=$'\033[0m'
 fi
-printf '%s%*s   %-*s   %-*s   %-*s   %-*s   %-*s   %s%s\n' \
-    "$c_head" \
-    "$repo_width" "REP" \
-    "$session_width" "SESSION" \
-    "$state_width" "STATE" \
-    "$agent_width" "AGENT" \
-    "$age_width" "AGE" \
-    "$pr_width" "PR" "BRANCH" \
-    "$c_head_reset"
-
-active_idx=()
-open_idx=()
-for i in "${!paths[@]}"; do
-    if [[ "${state_cells[$i]}" == "open" ]]; then
-        open_idx+=("$i")
-    else
-        active_idx+=("$i")
-    fi
-done
+printf '%s open · %s in use · %s parked · %s reclaimable' "${#open_idx[@]}" "$in_use" "$parked" "$reclaimable"
+(( working )) && printf ' · %s under maintenance' "$working"
+printf '\n'
+if (( reclaimable )); then
+    printf 'Local estimate · verify with just reclaim --dry-run\n'
+fi
+header() {
+    printf '%s%*s   %-*s   %-*s   %-*s   %-*s   %-*s   %-*s   %s%s\n' \
+        "$c_head" "$repo_width" REP "$session_width" SESSION "$state_width" STATE \
+        "$reason_width" REASON "$agent_width" AGENT "$age_width" AGE "$pr_width" PR "$1" "$c_head_reset"
+}
 
 # Active rows render most-recently-used first (by last write). Clones with no
 # session sort last among active; ties keep natural clone order via the index
@@ -347,7 +291,7 @@ use_links=0
 state_color() {
     case "$1" in
         open)               printf '%s' "$c_green"  ;;
-        merged)             printf '%s' "$c_purple" ;;
+        merged|reclaimable) printf '%s' "$c_purple" ;;
         parked)             printf '%s' "$c_cyan"   ;;
         "in use"|pull|push) printf '%s' "$c_yellow" ;;
         broken)             printf '%s' "$c_red"    ;;
@@ -421,26 +365,29 @@ print_row() {
         [[ "$pr" != "$pr_num" ]] && pr_out+="${c_purple_dim}⅄${c_reset}"
     fi
 
-    printf '%s%s%s%s   %s%s   %s%s%s%s   %s%s%s%s   %s%s%s%s   %s%s   %s\n' \
+    printf '%s%s%s%s   %s%s   %s%s%s%s   %-*s   %s%s%s%s   %s%s%s%s   %s%s   %s\n' \
         "$name_tail" "$sc" "$name" "$c_reset" \
         "$session" "$sess_tail" \
         "$sc" "$state" "$c_reset" "$state_tail" \
+        "$reason_width" "${reason_cells[$i]}" \
         "$agent_c" "$agent" "$c_reset" "$agent_tail" \
         "$ac" "$age" "$c_reset" "$age_tail" \
         "$pr_out" "$pr_tail" \
         "${bc}${branch_cells[$i]}${c_reset}"
 }
 
-# Active clones first, then open ones (the grabbable answer) last.
-for i in ${active_idx[@]+"${active_idx[@]}"}; do print_row "$i"; done
-for i in ${open_idx[@]+"${open_idx[@]}"}; do print_row "$i"; done
-
-# Reclaimable clones, for the footer's nudge (verdict rows only — occupied
-# or drifted ones already lost the merged state upstream).
-merged_names=()
-for i in "${!paths[@]}"; do
-    [[ "${state_cells[$i]}" == "merged" ]] && merged_names+=("${name_cells[$i]}")
-done
+if (( ${#active_idx[@]} )) || [[ -n "$show_all" && ${#open_idx[@]} -gt 0 ]]; then
+    header BRANCH
+    for i in ${active_idx[@]+"${active_idx[@]}"}; do print_row "$i"; done
+    if [[ -n "$show_all" ]]; then
+        for i in ${open_idx[@]+"${open_idx[@]}"}; do print_row "$i"; done
+    fi
+fi
+if (( ${#linked_idx[@]} )); then
+    printf '\nLinked worktrees (outside pool)\n'
+    header 'BRANCH (WORKTREE)'
+    for i in "${linked_idx[@]}"; do print_row "$i"; done
+fi
 
 # Join "$@" with " · ".
 join_dot() {
@@ -455,9 +402,8 @@ join_dot() {
 # Count comma-separated items (empty string -> 0).
 csv_count() {
     [[ -z "$1" ]] && { echo 0; return; }
-    local IFS=','
-    # shellcheck disable=SC2206
-    local arr=($1)
+    local arr
+    IFS=, read -r -a arr <<<"$1"
     echo "${#arr[@]}"
 }
 
@@ -473,57 +419,40 @@ print_footer() {
         reset=$'\033[0m'
     fi
 
-    # The reclaim nudge: merged rows are latent capacity, so the remedy is
-    # printed next to the signal — bare enough to run on reflex. Joins the
-    # last-sync line when one renders, stands alone otherwise.
-    local note="" joined="" n
-    for n in ${merged_names[@]+"${merged_names[@]}"}; do
-        joined+="${joined:+, }$n"
-    done
-    if (( ${#merged_names[@]} > 0 )); then
-        note="${#merged_names[@]} merged ($joined) — verify with \`just reclaim --dry-run\`"
-    fi
-
     if lifecycle syncing; then
-        local started elapsed rel
-        started=$(stat -f %m "$RUNTIME_DIR/sync.flock" 2>/dev/null || echo 0)
-        if (( started > 0 )); then
-            elapsed=$(( $(date +%s) - started ))
-            rel=$(format_relative "$elapsed")
-            printf '\n%ssyncing in background (started %s ago)%s\n' "$dim" "$rel" "$reset"
+        local started
+        started=$(stat -f %m "$RUNTIME_DIR/sync.flock" 2>/dev/null)
+        if [[ "$started" =~ ^[0-9]+$ ]]; then
+            printf '\n%ssyncing in background (started %s ago)%s\n' "$dim" "$(format_relative "$((now - started))")" "$reset"
         else
             printf '\n%ssyncing in background%s\n' "$dim" "$reset"
         fi
-        [[ -n "$note" ]] && printf '%s%s%s\n' "$dim" "$note" "$reset"
-        return 0
     fi
 
     local last="$RUNTIME_DIR/last-sync"
-    if [[ ! -f "$last" ]]; then
-        [[ -n "$note" ]] && printf '\n%s%s%s\n' "$dim" "$note" "$reset"
-        return 0
-    fi
-
-    local line; line=$(cat "$last")
-    local epoch duration pulled fetched failed
-    epoch="${line%% *}"; line="${line#* }"
-    duration="${line%% *}"; line="${line#* }"
-    # Remaining tokens are pulled=... fetched=... failed=...
-    pulled="${line#*pulled=}"; pulled="${pulled%% *}"
-    fetched="${line#*fetched=}"; fetched="${fetched%% *}"
-    failed="${line#*failed=}"; failed="${failed%% *}"
+    [[ -f "$last" ]] || return 0
+    local epoch duration pulled fetched failed maintenance
+    read -r epoch duration pulled fetched failed maintenance < "$last"
+    [[ "$epoch" =~ ^[0-9]{1,11}$ && "$duration" =~ ^[0-9]+$ &&
+        "$pulled" == pulled=* && "$fetched" == fetched=* && "$failed" == failed=* ]] || return 0
+    epoch=$((10#$epoch))
+    pulled=${pulled#pulled=}
+    fetched=${fetched#fetched=}
+    failed=${failed#failed=}
 
     local elapsed; elapsed=$(( $(date +%s) - epoch ))
     local rel; rel=$(format_relative "$elapsed")
 
     local parts=()
+    if [[ "$maintenance" =~ ^reclaimed=([0-9]+)[[:space:]]refreshed=([0-9]+)[[:space:]]skipped=[0-9]+$ ]]; then
+        parts+=("${BASH_REMATCH[2]} updated" "${BASH_REMATCH[1]} reclaimed")
+    fi
     [[ -n "$pulled" ]]  && parts+=("pulled $(csv_human "$pulled")")
     [[ -n "$fetched" ]] && parts+=("fetched $(csv_count "$fetched")")
     if [[ -n "$failed" ]]; then
         local nf; nf=$(csv_count "$failed")
         parts+=("$nf failed ($(csv_human "$failed"))")
     fi
-    [[ -n "$note" ]] && parts+=("$note")
 
     if (( ${#parts[@]} == 0 )); then
         printf '\n%slast sync %s ago (%ss)%s\n' "$dim" "$rel" "$duration" "$reset"
@@ -533,7 +462,10 @@ print_footer() {
 }
 
 print_footer
-if [[ -f "$RUNTIME_DIR/last-reclaim" ]]; then
-    printf '\nLast '
-    cat "$RUNTIME_DIR/last-reclaim"
+if [[ -s "$RUNTIME_DIR/last-reclaim" ]]; then
+    # This report also covers manual passes and can be newer than last-sync.
+    awk 'NR == 1 && /^reclaim: reclaimed=[0-9]+ refreshed=[0-9]+ skipped=[0-9]+$/ {
+            print "Last " $0; valid=1; next
+         }
+         valid && /: (reclaimed|refreshed) /' "$RUNTIME_DIR/last-reclaim"
 fi

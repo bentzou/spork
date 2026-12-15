@@ -66,6 +66,10 @@ class SyncTrunkTest(unittest.TestCase):
             self.assertEqual(git("-C", workspace / "p1", "rev-parse", "HEAD"), target)
             log = (runtime / "sync.log").read_text()
             self.assertIn("refreshed=1", log)
+            (runtime / "last-reclaim").unlink()
+            status = subprocess.check_output(["bash", str(workspace / ".spork/tools/status-all.sh")],
+                                             cwd=workspace, env=env, text=True)
+            self.assertIn("1 updated · 0 reclaimed", status)
             self.assertIn("unpushed or diverged trunk", log)
             self.assertTrue((pins / "p6").exists())
             activity = runtime / "activity/p1"
@@ -81,6 +85,7 @@ class SyncTrunkTest(unittest.TestCase):
             subprocess.run(["bash", str(workspace / ".spork/tools/sync-bg.sh")],
                            cwd=workspace, env=env, check=True)
             self.assertEqual(git("-C", workspace / "p1", "rev-parse", "HEAD"), local_tip)
+            self.assertIn("failed=mirror", (runtime / "last-sync").read_text())
 
 
 if __name__ == "__main__":

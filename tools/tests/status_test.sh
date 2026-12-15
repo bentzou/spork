@@ -70,7 +70,7 @@ EOF
     git -C "$WS/pX" checkout -q -b feature
 }
 
-status() { ( cd "$WS" && ./.spork/tools/status-all.sh ); }
+status() { ( cd "$WS" && ./.spork/tools/status-all.sh --all | sed -n '/^ *REP /,$p' ); }
 # Write an ai-title session log for clone <name>, at the project dir Claude Code
 # would use (the clone's absolute cwd with `/` → `-`).
 session_for() {
@@ -336,6 +336,7 @@ echo "status: merged verdict — PR landed AND tip matches its headRefOid"
 make_workspace 2
 mkdir -p "$WS/.spork.local/runtime"
 oid=$(git -C "$WS/pX" rev-parse HEAD)
+track_origin pX "$oid"
 
 # The full predicate holds: clean tree, off trunk, cached merged PR, tip match.
 printf 'feature\t123\tmerged\t%s\n' "$oid" > "$WS/.spork.local/runtime/pr-map"
@@ -369,20 +370,11 @@ printf 'feature\t123\n' > "$WS/.spork.local/runtime/pr-map"
 check "legacy row -> parked" "parked" "$(state_of pX)"
 check "legacy row cell is plain" "#123" "$(field_of PR pX)"
 
-# The footer names the reclaimable clone with the exact command.
+# The local candidate is counted separately from parked rows.
 printf 'feature\t123\tmerged\t%s\n' "$oid" > "$WS/.spork.local/runtime/pr-map"
-last=$(status | tail -1)
-case "$last" in
-    *"1 merged (pX)"*"just reclaim --dry-run"*) ok "footer nudges the reclaim" ;;
-    *) bad "footer nudges the reclaim (got [$last])" ;;
-esac
-# ...and disappears when nothing is reclaimable.
-printf 'feature\t123\topen\t%s\n' "$oid" > "$WS/.spork.local/runtime/pr-map"
-last=$(status | tail -1)
-case "$last" in
-    *merged*) bad "no verdicts -> no nudge (got [$last])" ;;
-    *) ok "no verdicts -> no nudge" ;;
-esac
+out=$(cd "$WS" && ./.spork/tools/status-all.sh)
+check "merged candidate" "2 open · 0 in use · 0 parked · 1 reclaimable" "$(head -1 <<<"$out")"
+check "default hides open rows" 0 "$(grep -cE '^ *p[12] ' <<<"$out")"
 
 # ---------------------------------------------------------------------------
 echo

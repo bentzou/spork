@@ -174,6 +174,7 @@ class Clone:
         branch = headers["branch.head"]
         require(head and branch and self.checkout_id() == key, "clone changed")
         self.key, self.branch, self.head, self.dirty = key, branch, head, dirty
+        self.divergence = headers.get("branch.ab", "")
         self.ready = (branch == self.trunk and not dirty and head != "(initial)"
                       and ("branch.upstream" not in headers or headers.get("branch.ab") == "+0 -0"))
         self.fingerprint = [branch, head, changes.hexdigest()]
@@ -299,11 +300,6 @@ def main(root, action, *args):
         return
     name, *args = args
     clone = Clone(root, name)
-    if action == "status":
-        operation = busy(clone.mutex)
-        if operation:
-            print(operation)
-            return
     key = clone.checkout_id()
     if action == "begin":
         lock(9, args[0])
@@ -357,15 +353,7 @@ def main(root, action, *args):
     with stream as handle:
         if handle:
             lock(handle.fileno(), "" if dry else "busy")
-        if action == "status":
-            clone.inspect()
-            live = clone.owner()
-            clone.observe(int(args[0]), bool(live) or args[1] == "1")
-            if clone.pinned():
-                print("pinned")
-            elif live:
-                print("in use")
-        elif action in ("pin", "unpin"):
+        if action in ("pin", "unpin"):
             clone.inspect()
             require(clone.key == key, "clone replaced")
             if action == "pin":

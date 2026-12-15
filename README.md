@@ -6,7 +6,7 @@ one. Use any prefix you like (`p`, `clone-`, etc).
 
 - `just claude` / `just codex` — grabs a free clone and starts a
   session in it
-- `just status` — shows which session lives where
+- `just status` — shows pool capacity and which session lives where
 - `just sync` — updates every clone in the background
 - `just resume` — picks a past session back up
 
@@ -17,11 +17,10 @@ updates them all.
 
 ```console
 $ just sync                  # prints status, syncs in background
-REP  SESSION                      STATE   AGENT
-p1   Fix image cache expiry bug   in use  Claude
-p2   Spike: sqlite cache backend  parked  Codex
-p3                                open
-p4                                open
+2 open · 1 in use · 1 parked · 0 reclaimable
+REP   SESSION                       STATE    REASON                     AGENT    AGE   PR    BRANCH
+ p1   Fix image cache expiry bug    in use                              Claude   2m    #12   fix/cache
+ p2   Spike: sqlite cache backend   parked   dirty, snapshot required   Codex    5d          spike
 
 $ just claude [my prompt]    # starts claude in p3
 
@@ -43,9 +42,10 @@ $ just resume p2             # reopens p2's last session
 
 ```console
 $ js                         # just sync - prints status, updates in background
-REP  SESSION                      STATE   AGENT
-p1   Fix image cache expiry bug   in use  Claude
-p2   Spike: sqlite cache backend  parked  Codex
+2 open · 1 in use · 1 parked · 0 reclaimable
+REP   SESSION                       STATE    REASON                     AGENT    AGE   PR    BRANCH
+ p1   Fix image cache expiry bug    in use                              Claude   2m    #12   fix/cache
+ p2   Spike: sqlite cache backend   parked   dirty, snapshot required   Codex    5d          spike
 
 $ jc [my prompt]             # just claude - starts claude in next open clone
 
@@ -118,6 +118,28 @@ others, and deleting the directory removes it entirely. And the
 shared mirror means this costs no more disk than worktrees would.
 A worktree backend may still be added later.
 
+### Reading pool status
+
+`just status` counts each full clone once. Open clones are ready to claim.
+Use `just status --all` to show their names in natural order after the active
+rows. In-use rows describe the current occupant. Parked includes pinned,
+dirty, ahead or behind, and uncertain checkouts. STATE and REASON explain
+each row. A clone being updated shows `syncing` and counts separately under
+maintenance. Linked worktrees beside a clone appear in their own section
+with the parent in REP and the folder after the branch. They add no slots.
+
+Reclaimable is a local estimate, including eligible merged branches. Status
+applies the same checkout, inactivity, PR ancestry and fast-forward rules as
+`just reclaim --dry-run` using cached PRs and local origin refs. Missing
+activity cannot satisfy an idle threshold. Missing remote refs or a stale
+cache can change the estimate. Run the dry run for fresh remote checks.
+AGE describes the displayed session. A dash means no session is known.
+
+Status does no network calls and writes no activity, locks, refs or index.
+The footer shows the last sync's updates, reclamations and fetch results
+when available. The latest reclaim pass can be newer, so its totals and
+changed clones appear separately.
+
 ### Clone safety and activity
 
 Pool commands need Python 3, Git, `ps` and `lsof`. Run them from the workspace
@@ -143,7 +165,7 @@ are mutation targets. Missing process information, inconsistent Git state
 and uncertain identity stop maintenance. The locks coordinate Spork workers.
 An external program can still change files after the last check.
 
-Status and workers record observations in `.spork.local/runtime/activity/<name>`.
+Workers record observations in `.spork.local/runtime/activity/<name>`.
 The first observation of a clone or replacement starts a fresh baseline.
 Session activity includes claims, releases and observed transcript times.
 Workspace activity includes occupancy, branch and HEAD changes and edits
@@ -163,7 +185,7 @@ is missing locally, the preview explains which check needs a fetch.
 `just reclaim` runs one pass. Background sync runs the same policy after
 refreshing the mirror. When no free clone is available, a pool claim runs
 one pass and retries once. No service runs between commands. `just status`
-shows the last pass's counts and reasons. Background runs also record them
+shows the last pass's counts and changed clones. Background runs also record them
 in `.spork.local/runtime/sync.log`.
 
 | Clean and unoccupied checkout | When it returns to current trunk |
@@ -204,7 +226,7 @@ setting to add yourself is `POST_CLONE`.
 | --- | --- |
 | `just claude "hello world"` | Start a session in a free clone, with an optional prompt. |
 | `just codex "hello world"` | Start a session in a free clone, with an optional prompt. |
-| `just status` | Show each clone's state. |
+| `just status [--all]` | Show pool capacity and activity. Include open rows with `--all`. |
 | `just sync` | Update everything in the background. |
 
 ### manage — take care of the pool
