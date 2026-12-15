@@ -112,6 +112,47 @@ exec "$git" "$@"
         self.assertIn("p2: reclaimed", out)
         self.assertNotIn("p3: skipped", out)
 
+    def test_same_summary_in_both_readouts(self):
+        sync = self.runtime / "last-sync"
+        latest = self.runtime / "last-reclaim"
+        for suffix, archived in [("", ""), (" archived=0", " · 0 archived"),
+                                 (" archived=2", " · 2 archived")]:
+            with self.subTest(suffix=suffix):
+                summary = f"reclaimed=3 refreshed=12 skipped=1{suffix}"
+                sync.write_text(f"{int(time.time())} 6 pulled= fetched= failed= {summary}\n")
+                latest.write_text(f"reclaim: {summary}\np1: refreshed (idle)\np2: skipped (dirty)\n")
+                before = [(p.stat().st_mtime_ns, p.read_bytes()) for p in (sync, latest)]
+                out = self.status()
+                self.assertTrue(out.endswith(
+                    f"(6s): 12 updated · 3 reclaimed{archived}\n"
+                    f"Last reclaim: {summary}\np1: refreshed (idle)\n"), out)
+                self.assertEqual(before, [(p.stat().st_mtime_ns, p.read_bytes()) for p in (sync, latest)])
+
+    def test_newer_manual_pass_keeps_restore_for_skipped_cleanup(self):
+        (self.runtime / "last-sync").write_text(
+            f"{int(time.time())} 6 pulled= fetched=p1 failed= "
+            "reclaimed=1 refreshed=2 skipped=0 archived=0\n")
+        summary = "reclaimed=1 refreshed=0 skipped=2 archived=2"
+        saved = ("p1: reclaimed (idle, archive a1, just restore a1)\n"
+                 "p2: skipped (changed, archive a2, just restore a2)\n")
+        (self.runtime / "last-reclaim").write_text(
+            f"reclaim: {summary}\n{saved}p3: skipped (dirty)\n")
+        out = self.status()
+        self.assertTrue(out.endswith(
+            "(6s): 2 updated · 1 reclaimed · 0 archived · fetched 1\n"
+            f"Last reclaim: {summary}\n{saved}"), out)
+
+    def test_invalid_summary_hides_details_and_preserves_sync_metadata(self):
+        for summary in ("reclaimed=1 refreshed=2", "reclaimed=1 refreshed=2 skipped=-1",
+                        "reclaimed=1 refreshed=2 skipped=0 archived=1 extra"):
+            with self.subTest(summary=summary):
+                (self.runtime / "last-sync").write_text(
+                    f"{int(time.time())} 6 pulled=p1 fetched= failed= {summary}\n")
+                (self.runtime / "last-reclaim").write_text(
+                    f"reclaim: {summary}\np1: reclaimed (idle, just restore a1)\n")
+                out = self.status()
+                self.assertTrue(out.endswith("(6s): pulled p1\n"), out)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -412,6 +412,15 @@ csv_human() {
     printf '%s' "${1//,/, }"
 }
 
+# sync-bg saves the first line without "reclaim: ". Older passes omit archived.
+# last-sync accepts whitespace separators, last-reclaim uses literal spaces.
+# BASH_REMATCH holds reclaimed (1), refreshed (2) and optional archived (4).
+match_maintenance() {
+    local sep=$2
+    local pattern="^reclaimed=([0-9]+)${sep}refreshed=([0-9]+)${sep}skipped=[0-9]+(${sep}archived=([0-9]+))?$"
+    [[ "$1" =~ $pattern ]]
+}
+
 print_footer() {
     local dim='' reset=''
     if [[ -t 1 ]]; then
@@ -444,7 +453,7 @@ print_footer() {
     local rel; rel=$(format_relative "$elapsed")
 
     local parts=()
-    if [[ "$maintenance" =~ ^reclaimed=([0-9]+)[[:space:]]refreshed=([0-9]+)[[:space:]]skipped=[0-9]+([[:space:]]archived=([0-9]+))?$ ]]; then
+    if match_maintenance "$maintenance" '[[:space:]]'; then
         parts+=("${BASH_REMATCH[2]} updated" "${BASH_REMATCH[1]} reclaimed")
         if [[ -n "${BASH_REMATCH[4]:-}" ]]; then parts+=("${BASH_REMATCH[4]} archived"); fi
     fi
@@ -462,11 +471,17 @@ print_footer() {
     fi
 }
 
+# A newer manual pass can replace this report. Read header and details together.
+print_last_reclaim() {
+    local header
+    IFS= read -r header || [[ -n "$header" ]] || return 0
+    [[ "$header" == "reclaim: "* ]] || return 0
+    match_maintenance "${header#reclaim: }" ' ' || return 0
+    printf 'Last %s\n' "$header"
+    awk '/: (reclaimed|refreshed) / || /just restore /'
+}
+
 print_footer
 if [[ -s "$RUNTIME_DIR/last-reclaim" ]]; then
-    # This report also covers manual passes and can be newer than last-sync.
-    awk 'NR == 1 && /^reclaim: reclaimed=[0-9]+ refreshed=[0-9]+ skipped=[0-9]+( archived=[0-9]+)?$/ {
-            print "Last " $0; valid=1; next
-         }
-         valid && (/: (reclaimed|refreshed) / || /just restore /)' "$RUNTIME_DIR/last-reclaim"
+    print_last_reclaim < "$RUNTIME_DIR/last-reclaim"
 fi
