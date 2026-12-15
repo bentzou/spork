@@ -10,6 +10,7 @@ import sys
 import tempfile
 import time
 
+import archive
 from lifecycle import Clone, Refused, lock, require
 from pr_lookup import current_pr
 
@@ -29,6 +30,11 @@ def has_object(clone, oid):
 
 
 def reason_for(clone, pr, idle, dry=True, session=0):
+    if clone.dirty:
+        require(clone.has_baseline, "dirty, unknown idle age")
+        require(idle >= 7 * DAY, "dirty, idle less than 7d")
+        archive.inventory(clone.path, clone.head)
+        return "dirty, idle 7d, archive before reclaim"
     if clone.branch == clone.trunk:
         return "clean trunk"
     reason = "inactive branch"
@@ -70,7 +76,6 @@ def inspect_idle(clone, key, session, dry):
 
 
 def check_checkout(clone):
-    require(not clone.dirty, "dirty, snapshot required")
     require(clone.branch != "(detached)", "detached HEAD")
     require(clone.standalone(), "linked-worktrees")
 
@@ -82,14 +87,73 @@ def check_target(clone, local, target, reason, dry=True):
         require(ancestor(clone, local, target), "unpushed or diverged trunk")
 
 
-def maintain(clone, key, session, occupied, slug, dry, fresh):
+def latest_session(clone):
+    raw = subprocess.check_output(["bash", Path(__file__).with_name("archive.sh"),
+                                   "session", clone.path.name])
+    epoch, agent, session_id, title, end = raw.decode().split("\0")
+    require(not end, "invalid session metadata")
+    return int(epoch), agent, session_id, title
+
+
+def pack_stamp(folder):
+    info = (folder / "objects.pack").lstat()
+    return info.st_dev, info.st_ino, info.st_size, info.st_ctime_ns
+
+
+def clean_archived(clone, key, fd, folder, recheck, metadata):
+    stamp = pack_stamp(folder)
+    record = archive.read_record(folder, folder.name)
+    archive.verify(folder, record)
+    # Use the verified work tree as Git's old side, including untracked
+    # files. A two-tree checkout protects later edits and ignored collisions.
+    # Keep the real index intact until Git succeeds.
+    path = clone.path
+    gitdir = path / ".git"
+    with tempfile.TemporaryDirectory(dir=gitdir) as tmp:
+        alternate = Path(tmp) / "index"
+        archive.git(path, "read-tree", record["work"], index=alternate)
+        archive.git(path, "update-index", "--refresh", index=alternate)
+        expected = tuple(archive.tree(path, record[k]) for k in ("index", "work"))
+        # Hash both trees before the final live probe. Keep a byte-level
+        # guard on the real index across the gap until we acquire index.lock.
+        index = gitdir / "index"
+        with index.open("rb") as stream:
+            original = archive.digest(stream)
+        require(archive.inventory(path, clone.head) == expected, "source differs from archive")
+        require(latest_session(clone) == metadata, "session changed")
+        recheck()
+        clone.verify_lock(key, fd)
+        require(clone.head == record["head"] and clone.branch == record["branch"],
+                "archive source changed")
+        marker = gitdir / "index.lock"
+        with marker.open("xb"):
+            try:
+                with index.open("rb") as stream:
+                    require(archive.digest(stream) == original, "index changed")
+                require(not clone.pinned() and not clone.owner() and clone.standalone()
+                        and clone.checkout_id() == key, "checkout no longer available")
+                require(archive.read_record(folder, folder.name) == record
+                        and pack_stamp(folder) == stamp, "published archive changed")
+                archive.git(path, "read-tree", "-m", "-u", record["work"], record["head"],
+                            index=alternate)
+                os.replace(alternate, index)
+            finally:
+                marker.unlink()
+    return record
+
+
+def maintain(clone, key, session, occupied, slug, dry, fresh, fd):
     idle = inspect_idle(clone, key, session, dry)
-    require(not occupied, "in use (process)")
+    if occupied:
+        clone.observe(session, occupied=True, dry=dry)
+        raise Refused("in use (process)")
     sync = fresh is not None
     if sync:
         require(clone.path.name in fresh, "mirror fetch unavailable")
     before = clone.fingerprint
-    pr = current_pr(slug, clone.branch) if slug and clone.branch != clone.trunk else None
+    pr = None
+    if slug and not clone.dirty and clone.branch != clone.trunk:
+        pr = current_pr(slug, clone.branch)
     reason = reason_for(clone, pr, idle, dry, session)
     trunk = clone.trunk
     local = clone.git("rev-parse", "--verify", f"refs/heads/{trunk}^{{commit}}").decode().strip()
@@ -108,20 +172,32 @@ def maintain(clone, key, session, occupied, slug, dry, fresh):
         target = clone.git("rev-parse", "--verify", tracking).decode().strip()
 
     check_target(clone, local, target, reason, dry)
-    if clone.branch == trunk and local == target:
+    if not clone.dirty and clone.branch == trunk and local == target:
         return "skipped", "trunk up to date"
-    action = "refreshed" if clone.branch == trunk else "reclaimed"
+    action = "refreshed" if not clone.dirty and clone.branch == trunk else "reclaimed"
     if dry:
         return action, reason
 
-    def recheck(expected):
+    def recheck(expected=before):
         current_idle = inspect_idle(clone, key, session, False)
         require(clone.fingerprint == expected and current_idle >= idle, "workspace activity changed")
         require(clone.git("rev-parse", "--verify", tracking).decode().strip() == target,
                 "origin tracking ref not refreshed")
         require(clone.git("rev-parse", "--verify", ref).decode().strip() == local, "trunk changed")
 
-    recheck(before)
+    recheck()
+    if clone.dirty:
+        metadata = latest_session(clone)
+        require(metadata[0] == session, "session changed")
+        store = archive.archive_store(clone.path.parent)
+        clone.archive_id = archive.save(store, clone, key, reason, *metadata[1:], fd=fd)
+        folder = store / clone.archive_id
+        record = clean_archived(clone, key, fd, folder, recheck, metadata)
+        clone.inspect()
+        require(clone.key == key and clone.branch == record["branch"]
+                and clone.head == record["head"] and not clone.dirty, "changed during cleanup")
+        clone.observe(sync=True)
+        recheck(clone.fingerprint)
     if clone.branch != trunk:
         clone.git("switch", "--quiet", "--no-guess", "--no-overwrite-ignore", trunk)
         clone.inspect()
@@ -139,12 +215,19 @@ def maintain(clone, key, session, occupied, slug, dry, fresh):
 
 
 def main(root, slug, mode, flag=""):
+    # Never let inherited Git overrides redirect the archive or checkout.
+    for name in list(os.environ):
+        if name.startswith("GIT_") and name not in {
+                "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "GIT_NO_REPLACE_OBJECTS",
+                "GIT_NO_LAZY_FETCH", "GIT_ALLOW_PROTOCOL", "GIT_TERMINAL_PROMPT", "GIT_SSH_COMMAND"}:
+            del os.environ[name]
     root = Path(root).resolve()
     dry = flag == "--dry-run"
     fresh = set(Path(flag).read_text().splitlines()) if mode == "sync" else None
 
     def worker(line):
         name, session, occupied = line.rstrip("\n").split("\t")
+        clone = None
         try:
             clone = Clone(root, name)
             key = clone.checkout_id()
@@ -156,8 +239,8 @@ def main(root, slug, mode, flag=""):
             with stream as handle:
                 if handle:
                     lock(handle.fileno(), "" if dry else "reclaiming")
-                result, reason = maintain(clone, key, int(session), occupied == "1",
-                                          slug, dry, fresh)
+                result, reason = maintain(clone, key, int(session), occupied != "0",
+                                          slug, dry, fresh, handle.fileno() if handle else None)
         except subprocess.CalledProcessError as error:
             operation = error.cmd[0]
             if operation == "git":
@@ -165,14 +248,18 @@ def main(root, slug, mode, flag=""):
             result, reason = "skipped", f"{operation} failed"
         except (Refused, OSError, ValueError, TypeError, AttributeError, KeyError, OverflowError) as error:
             result, reason = "skipped", str(error)
-        return name, result, reason
+        archive_id = getattr(clone, "archive_id", None)
+        if archive_id:
+            reason += f", archive {archive_id}, just restore {archive_id}"
+        return name, result, reason, bool(archive_id or (dry and result == "reclaimed" and clone.dirty))
 
     lines = []
-    counts = dict(reclaimed=0, refreshed=0, skipped=0)
+    counts = dict(reclaimed=0, refreshed=0, skipped=0, archived=0)
     preview = {"reclaimed": "would reclaim", "refreshed": "would refresh", "skipped": "skip"}
     with ThreadPoolExecutor(max_workers=6) as pool:
-        for name, result, reason in pool.map(worker, sys.stdin):
+        for name, result, reason, archived in pool.map(worker, sys.stdin):
             counts[result] += 1
+            counts["archived"] += archived
             lines.append(f"{name}: {preview[result] if dry else result} ({reason})")
     summary = " ".join(f"{key}={value}" for key, value in counts.items())
     report = "\n".join([f"{'dry-run' if dry else 'reclaim'}: {summary}", *lines]) + "\n"

@@ -444,8 +444,9 @@ print_footer() {
     local rel; rel=$(format_relative "$elapsed")
 
     local parts=()
-    if [[ "$maintenance" =~ ^reclaimed=([0-9]+)[[:space:]]refreshed=([0-9]+)[[:space:]]skipped=[0-9]+$ ]]; then
+    if [[ "$maintenance" =~ ^reclaimed=([0-9]+)[[:space:]]refreshed=([0-9]+)[[:space:]]skipped=[0-9]+([[:space:]]archived=([0-9]+))?$ ]]; then
         parts+=("${BASH_REMATCH[2]} updated" "${BASH_REMATCH[1]} reclaimed")
+        if [[ -n "${BASH_REMATCH[4]:-}" ]]; then parts+=("${BASH_REMATCH[4]} archived"); fi
     fi
     [[ -n "$pulled" ]]  && parts+=("pulled $(csv_human "$pulled")")
     [[ -n "$fetched" ]] && parts+=("fetched $(csv_count "$fetched")")
@@ -464,8 +465,8 @@ print_footer() {
 print_footer
 if [[ -s "$RUNTIME_DIR/last-reclaim" ]]; then
     # This report also covers manual passes and can be newer than last-sync.
-    awk 'NR == 1 && /^reclaim: reclaimed=[0-9]+ refreshed=[0-9]+ skipped=[0-9]+$/ {
+    awk 'NR == 1 && /^reclaim: reclaimed=[0-9]+ refreshed=[0-9]+ skipped=[0-9]+( archived=[0-9]+)?$/ {
             print "Last " $0; valid=1; next
          }
-         valid && /: (reclaimed|refreshed) /' "$RUNTIME_DIR/last-reclaim"
+         valid && (/: (reclaimed|refreshed) / || /just restore /)' "$RUNTIME_DIR/last-reclaim"
 fi

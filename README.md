@@ -20,7 +20,7 @@ $ just sync                  # prints status, syncs in background
 2 open · 1 in use · 1 parked · 0 reclaimable
 REP   SESSION                       STATE    REASON                     AGENT    AGE   PR    BRANCH
  p1   Fix image cache expiry bug    in use                              Claude   2m    #12   fix/cache
- p2   Spike: sqlite cache backend   parked   dirty, snapshot required   Codex    5d          spike
+ p2   Spike: sqlite cache backend   parked   dirty, idle less than 7d   Codex    5d          spike
 
 $ just claude [my prompt]    # starts claude in p3
 
@@ -45,7 +45,7 @@ $ js                         # just sync - prints status, updates in background
 2 open · 1 in use · 1 parked · 0 reclaimable
 REP   SESSION                       STATE    REASON                     AGENT    AGE   PR    BRANCH
  p1   Fix image cache expiry bug    in use                              Claude   2m    #12   fix/cache
- p2   Spike: sqlite cache backend   parked   dirty, snapshot required   Codex    5d          spike
+ p2   Spike: sqlite cache backend   parked   dirty, idle less than 7d   Codex    5d          spike
 
 $ jc [my prompt]             # just claude - starts claude in next open clone
 
@@ -171,12 +171,13 @@ A worktree backend may still be added later.
 `just status` counts each full clone once. Open clones are ready to claim.
 Use `just status --all` to show their names in natural order after the active
 rows. In-use rows describe the current occupant. Parked includes pinned,
-dirty, ahead or behind, and uncertain checkouts. STATE and REASON explain
+recently edited, ahead or behind, and uncertain checkouts. STATE and REASON explain
 each row. A clone being updated shows `syncing` and counts separately under
 maintenance. Linked worktrees beside a clone appear in their own section
 with the parent in REP and the folder after the branch. They add no slots.
 
-Reclaimable is a local estimate, including eligible merged branches. Status
+Reclaimable is a local estimate, including eligible merged branches
+and dirty clones due for archiving. Status
 applies the same checkout, inactivity, PR ancestry and fast-forward rules as
 `just reclaim --dry-run` using cached PRs and local origin refs. Missing
 activity cannot satisfy an idle threshold. Missing remote refs or a stale
@@ -243,17 +244,35 @@ in `.spork.local/runtime/sync.log`.
 | Closed, unmerged PR covering this tip | After both 24 hours closed and 24 hours idle. |
 | Other branches, including open PRs and branches with new local commits | After seven days idle. |
 
-For GitHub origins, reclaim queries `gh` directly. The cached PR column is
+For clean branches on GitHub, reclaim queries `gh` directly. The cached PR column is
 only a hint. An open PR or newer use of a branch supersedes an old merge.
 `pr-123` resolves by number. Failed or ambiguous lookups skip the clone.
 Non-GitHub branches use the seven-day rule.
 
+**Dirty clones require seven full days of observed inactivity**, including
+dirty trunk and branches whose PR has merged or closed. PR state cannot
+shorten that wait. Pin work you want to keep in place. A preview checks
+the file inventory and reports the planned archive. Only a real run can
+verify available space and rehearse recovery.
+
+Under the clone lock, Spork writes the same permanent snapshot as
+`just archive`, verifies recovery in an empty repository and checks the
+published copy again. It compares the staged tree and actual working
+file bytes and modes with the archive, then rechecks session activity,
+occupancy, identity, pins and refs. Unsupported files, failed detection,
+concurrent changes and archive errors stop cleanup. Spork uses a temporary
+index to return only saved paths to HEAD, leaving ignored files alone.
+It then switches to trunk and fast-forwards as for a clean clone.
+
+The report includes the reason, full ID and `just restore <ID>` command.
+`archived` counts snapshots separately from successful reclamations. If
+cleanup or a later Git step fails, inspect the clone for partial changes
+and use the ID to recover into another open clone. Archives never expire.
+
 Reclaim leaves local branches and their unpushed commits intact. It skips
 ahead or diverged trunk, linked worktrees and their parents, detached HEAD,
-dirty trees, live claims, parked terminals, servers, pins and uncertain
-states. It never runs `clean`, forces checkout or takes a snapshot. If a
-check fails after switching branches, the clone can remain on local trunk
-with the original branch still available.
+live claims, parked terminals, servers, pins and uncertain states. It
+never runs `git clean` or forces checkout.
 
 ## Config
 
