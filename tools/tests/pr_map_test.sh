@@ -34,9 +34,10 @@ cat > "$STUB/gh" <<'EOF'
 [[ -n "${GH_FAIL:-}" ]] && { echo "boom: api exploded" >&2; exit 1; }
 printf '%s\n' "$*" >> "${GH_LOG:-/dev/null}"
 case "$*" in
-    *"pr view 77"*)  printf '77\tMERGED\tOID77\n' ;;
+    *"pr view 77"*)  echo '{"number":77,"state":"MERGED","headRefOid":"OID77"}' ;;
     *"pr view "*)    echo "no pull requests found" >&2; exit 1 ;;
-    *"--head done-branch"*) printf '55\tOID55\n' ;;
+    *"--head done-branch"*) echo '[{"headRefName":"done-branch","isCrossRepository":false,"number":55,"state":"MERGED","headRefOid":"OID55"}]' ;;
+    *"--head abandoned"*) echo '[{"headRefName":"abandoned","isCrossRepository":false,"number":33,"state":"CLOSED","headRefOid":"OID33","closedAt":"2026-08-01T00:00:00Z"}]' ;;
     *"--head "*)     : ;;  # branch with no merged PR: empty result
     *"pr list"*)     printf 'feat/x\t12\topen\tOIDX\npr-9\t9\topen\tOID9\n' ;;
 esac
@@ -102,11 +103,13 @@ mkclone p1 main          # trunk: never a candidate
 mkclone p2 done-branch   # merged PR #55
 mkclone p3 feat/x        # already in the open map: no probe
 mkclone p4 side-quest    # no PR at all: no row
+mkclone p6 abandoned
 mkclone p5 pr-77         # someone else's PR, checked out by number: merged
 : > "$STUB/gh.log"
 out=$(prmap); rc=$?
 check "refresh succeeds with a pool" 0 "$rc"
 map=$(map_file)
+check "closed row includes timestamp" 1 "$(grep -c $'abandoned\t33\tclosed\tOID33\t2026-08-01T00:00:00Z' <<<"$map")"
 case "$map" in *"done-branch	55	merged	OID55"*) ok "merged PR row cached with oid";; *) bad "merged PR row cached with oid (got [$map])";; esac
 case "$map" in *"pr-77	77	merged	OID77"*) ok "pr-<n> branch resolved by number";; *) bad "pr-<n> branch resolved by number (got [$map])";; esac
 case "$map" in *"side-quest"*) bad "branch without a PR stays out of the map";; *) ok "branch without a PR stays out of the map";; esac
@@ -147,7 +150,7 @@ make_workspace "git@github.com:testorg/testrepo.git"
     # pr_info_for_branch: number|state|oid, tolerant of legacy 2-field rows.
     printf 'feat/x\t12\topen\tOIDX\ndone\t55\tmerged\tOID55\nold\t3\n' > "$RUNTIME_DIR/pr-map"
     check "info: open row" "12|open|OIDX" "$(pr_info_for_branch feat/x)"
-    check "info: merged row" "55|merged|OID55" "$(pr_info_for_branch done)"
+    check "info: merged row" "55|merged|OID55" "$(pr_info_for_branch "done")"
     check "info: legacy row defaults to open" "3|open|" "$(pr_info_for_branch old)"
     check "info: pr-<n> fallback has unknown state" "42||" "$(pr_info_for_branch pr-42)"
     check "info: no pr anywhere -> empty" "" "$(pr_info_for_branch dev)"

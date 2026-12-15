@@ -66,10 +66,10 @@ claim owner agent='claude':
 release clone owner:
     @./.spork/tools/release.sh "{{clone}}" "{{owner}}"
 
-# One-line status per clone (no network).
+# Local pool capacity and maintenance. Include open rows with --all.
 [group('use')]
-status:
-    @./.spork/tools/status-all.sh
+status flag='':
+    @./.spork/tools/status-all.sh {{quote(flag)}}
 
 # Status table, then background tunnel-only recovery and fetch/pull via the shared mirror.
 [group('use')]

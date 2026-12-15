@@ -31,14 +31,45 @@ printf '== sync started %s ==\n' "$(date '+%Y-%m-%d %H:%M:%S')" >> "$LOG_FILE"
 # Recover tunnel-only occupancy even if mirror setup or the network is unavailable.
 bash "$SPORK_DIR/tools/recover-tunnels.sh" >> "$LOG_FILE" 2>&1
 
+# Keep this pass's result even if a manual run later replaces last-reclaim.
+fetched=()
+failed=()
+maintenance=""
+run_maintenance() {
+    local report
+    if report=$("$SPORK_DIR/tools/reclaim.sh" "$@" 2>> "$LOG_FILE"); then
+        printf '%s\n' "$report" >> "$LOG_FILE"
+        maintenance=${report%%$'\n'*}
+        maintenance=${maintenance#reclaim: }
+    else
+        failed+=(reclaim)
+    fi
+}
+
+finish_sync() {
+    local end_epoch duration fetched_csv failed_csv summary
+    end_epoch=$(date +%s)
+    duration=$(( end_epoch - start_epoch ))
+    printf '== done in %ss ==\n' "$duration" >> "$LOG_FILE"
+    summary="$RUNTIME_DIR/last-sync"
+    fetched_csv=$(IFS=,; printf '%s' "${fetched[*]:-}")
+    failed_csv=$(IFS=,; printf '%s' "${failed[*]:-}")
+    printf '%s %s pulled= fetched=%s failed=%s %s\n' \
+        "$end_epoch" "$duration" "$fetched_csv" "$failed_csv" "$maintenance" > "$summary.tmp.$$" &&
+        mv "$summary.tmp.$$" "$summary"
+}
+
 if [[ ! -d "$MIRROR_DIR" ]]; then
     echo "mirror not found at $MIRROR_DIR — run \`just sync-setup\` first" >> "$LOG_FILE"
-    "$SPORK_DIR/tools/reclaim.sh" reclaim >> "$LOG_FILE" 2>&1
+    run_maintenance reclaim
+    finish_sync
     exit 0
 fi
 
 if [[ "$(git -C "$MIRROR_DIR" config --get-all remote.origin.url)" != "$ORIGIN_URL" ]]; then
     echo "mirror: wrong or unavailable origin" >> "$LOG_FILE"
+    failed+=(mirror)
+    finish_sync
     exit 1
 fi
 
@@ -137,8 +168,6 @@ done
 
 # A failed clone fetch cannot authorize reuse via an old tracking ref.
 : > "$tmp_dir/fresh"
-fetched=()
-failed=()
 for ((j = 0; j < i; j++)); do
     line=$(cat "$tmp_dir/$j")
     printf '%s\n' "$line" >> "$LOG_FILE"
@@ -151,23 +180,11 @@ for ((j = 0; j < i; j++)); do
     esac
 done
 if (( mirror_fresh )); then
-    "$SPORK_DIR/tools/reclaim.sh" sync "$tmp_dir/fresh" >> "$LOG_FILE" 2>&1
+    run_maintenance sync "$tmp_dir/fresh"
 else
+    failed+=(mirror)
     echo "reclaim skipped (remote refresh failed)" >> "$LOG_FILE"
 fi
 
 rm -rf "$tmp_dir"
-end_epoch=$(date +%s)
-duration=$(( end_epoch - start_epoch ))
-printf '== done in %ss ==\n' "$duration" >> "$LOG_FILE"
-
-# Write last-sync summary atomically.
-summary="$RUNTIME_DIR/last-sync"
-tmp_summary="$summary.tmp.$$"
-{
-    fetched_csv=$(IFS=,; printf '%s' "${fetched[*]:-}")
-    failed_csv=$(IFS=,; printf '%s' "${failed[*]:-}")
-    printf '%s %s pulled= fetched=%s failed=%s\n' \
-        "$end_epoch" "$duration" "$fetched_csv" "$failed_csv"
-} > "$tmp_summary"
-mv "$tmp_summary" "$summary"
+finish_sync

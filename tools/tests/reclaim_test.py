@@ -47,10 +47,30 @@ class ReclaimTest(Workspace):
         return row
 
     def idle(self, hours):
-        self.tool("status-all.sh")
+        self.observe()
         data = json.loads(self.activity.read_text())
         data.update(baseline=int(time.time()) - hours * 3600, session=0, workspace=0)
         self.activity.write_text(json.dumps(data))
+
+    def test_status_shares_dry_run_policy_with_matching_refs(self):
+        self.git("update-ref", "refs/remotes/origin/main", "main")
+        for state, hours, expected in [
+            ("MERGED", 0, "merged PR #42"), ("CLOSED", 23, "idle less than 24h"),
+            ("CLOSED", 25, "closed PR #42, idle 24h"), ("OPEN", 167, "idle less than 7d"),
+            ("OPEN", 169, "open PR, idle 7d")
+        ]:
+            self.idle(hours)
+            pr = self.pr(state)
+            (self.runtime / "pr-map").write_text(
+                f"topic\t42\t{state.lower()}\t{self.head}\t{pr['closedAt']}\n")
+            preview = self.just("reclaim", "--dry-run")
+            status = self.just("status")
+            self.assertIn(expected, preview)
+            self.assertIn(expected, status)
+            self.assertEqual("would reclaim" in preview, "1 reclaimable" in status)
+        self.git("branch", "-f", "main", "topic")
+        for output in (self.just("reclaim", "--dry-run"), self.just("status")):
+            self.assertIn("unpushed or diverged trunk", output)
 
     def test_dry_run_pin_and_merged_ancestor(self):
         self.git("commit", "--allow-empty", "-qm", "PR tip")
@@ -110,6 +130,11 @@ class ReclaimTest(Workspace):
         self.assertEqual(self.git("rev-parse", "topic").decode().strip(), self.head)
         self.assertEqual((self.claim / "pid").read_text().strip(), self.pid)
 
+    def test_sync_without_mirror_reports_reclamation(self):
+        self.pr()
+        self.tool("sync-bg.sh")
+        self.assertIn("0 updated · 1 reclaimed", self.just("status"))
+
     def test_background_reclaims_inactive_branch(self):
         self.git("remote", "set-url", "origin", self.origin)
         (self.runtime.parent / "config").write_text(f"ORIGIN_URL={self.origin}\nTRUNK_BRANCH=main\n")
@@ -120,6 +145,7 @@ class ReclaimTest(Workspace):
         self.idle(169)
         self.tool("sync-bg.sh")
         self.assertIn("reclaimed=1", (self.runtime / "sync.log").read_text())
+        self.assertIn("0 updated · 1 reclaimed", self.just("status"))
         self.assertEqual(self.git("branch", "--show-current"), b"main\n")
         self.assertEqual(self.git("rev-parse", "topic").decode().strip(), self.head)
 

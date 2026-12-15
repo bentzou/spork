@@ -51,6 +51,14 @@ class Workspace(unittest.TestCase):
         self.assertEqual(process.returncode == 0, ok, (script, out, err))
         return out
 
+    def observe(self):
+        worker = self.start("bash", "-c", """
+            . .spork/tools/_lib.sh
+            begin_clone p1 syncing && lifecycle fetch p1 "$CLONE_KEY"
+        """)
+        out, err = worker.communicate(timeout=30)
+        self.assertEqual(worker.returncode, 0, (out, err))
+
 
 class LifecycleTest(Workspace):
     def test_stale_claim_has_one_winner_and_late_release_is_safe(self):
@@ -152,7 +160,7 @@ class LifecycleTest(Workspace):
         self.assertEqual(json.loads(self.activity.read_text())["workspace"], 0)
 
     def test_locked_reclaim_plan_matches_dry_run(self):
-        self.tool("status-all.sh")
+        self.observe()
         plan = json.loads(self.tool("policy.sh", "p1", "0"))
         self.assertEqual(plan["reason"], "snapshot-required")
         worker = self.start("bash", "-c", """
@@ -181,13 +189,13 @@ class LifecycleTest(Workspace):
         preview = json.loads(self.tool("policy.sh", "p1", "0"))
         self.assertEqual(preview["reason"], "unknown-age")
         self.assertFalse(self.activity.exists())
-        self.tool("status-all.sh")
+        self.observe()
         data = json.loads(self.activity.read_text())
         self.assertGreaterEqual(data["baseline"], int(time.time()) - 20)
         self.assertEqual(data["workspace"], 0)
         work = self.path / "work"
         work.write_text("one")
-        self.tool("status-all.sh")
+        self.observe()
         data = json.loads(self.activity.read_text())
         self.assertGreater(data["workspace"], 0)
         data["workspace"] = 1
@@ -196,7 +204,7 @@ class LifecycleTest(Workspace):
         plan = json.loads(self.tool("policy.sh", "p1", "3600"))
         self.assertEqual(plan["reason"], "recent")
         self.assertEqual(json.loads(self.activity.read_text()), data)
-        self.tool("status-all.sh")
+        self.observe()
         self.assertGreater(json.loads(self.activity.read_text())["workspace"], 1)
         self.activity.write_text("{")
         self.tool("policy.sh", "p1", "0", ok=False)

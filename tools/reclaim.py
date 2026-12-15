@@ -2,7 +2,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from datetime import datetime
-import json
 import os
 from pathlib import Path
 import re
@@ -12,6 +11,7 @@ import tempfile
 import time
 
 from lifecycle import Clone, Refused, lock, require
+from pr_lookup import current_pr
 
 
 DAY = 86400
@@ -23,41 +23,14 @@ def ancestor(clone, older, newer):
     return result.returncode == 0
 
 
-def current_pr(slug, branch):
-    number = re.fullmatch(r"pr-([0-9]+)", branch)
-    fields = "number,state,headRefOid,headRefName,isCrossRepository,closedAt"
-    if number:
-        query = ["view", number[1]]
-    else:
-        query = ["list", "--head", branch, "--state", "all", "--limit", "100"]
-    try:
-        raw = subprocess.check_output(["gh", "pr", *query, "--repo", slug, "--json", fields],
-                                      stderr=subprocess.PIPE, timeout=20)
-        rows = json.loads(raw)
-    except (OSError, subprocess.SubprocessError, ValueError):
-        raise Refused("PR verification unavailable")
-    if number:
-        require(rows["number"] == int(number[1]), "wrong PR number")
-        return rows
-    require(isinstance(rows, list) and len(rows) < 100, "incomplete PR history")
-    if not rows:
-        return None
-    for row in rows:
-        require(row["headRefName"] == branch and row["isCrossRepository"] is False
-                and type(row["number"]) is int, "ambiguous PR branch")
-    # Never select a historical merge over a newer use of the same name.
-    return max(rows, key=lambda row: (row["state"] == "OPEN", row["number"]))
-
-
 def has_object(clone, oid):
     return subprocess.run(["git", "-C", clone.path, "cat-file", "-e", oid],
                           stderr=subprocess.PIPE).returncode == 0
 
 
-def reason_for(clone, slug, idle, dry, session):
+def reason_for(clone, pr, idle, dry=True, session=0):
     if clone.branch == clone.trunk:
         return "clean trunk"
-    pr = current_pr(slug, clone.branch) if slug else None
     reason = "inactive branch"
     if pr:
         state, oid = pr["state"], pr["headRefOid"]
@@ -92,10 +65,21 @@ def reason_for(clone, slug, idle, dry, session):
 
 def inspect_idle(clone, key, session, dry):
     idle = clone.check("reclaim", key, dry=dry, session=session)
+    check_checkout(clone)
+    return idle
+
+
+def check_checkout(clone):
     require(not clone.dirty, "dirty, snapshot required")
     require(clone.branch != "(detached)", "detached HEAD")
     require(clone.standalone(), "linked-worktrees")
-    return idle
+
+
+def check_target(clone, local, target, reason, dry=True):
+    if local != target:
+        if dry and not has_object(clone, target):
+            raise Refused(f"{reason}, fetch required to verify fast-forward")
+        require(ancestor(clone, local, target), "unpushed or diverged trunk")
 
 
 def maintain(clone, key, session, occupied, slug, dry, fresh):
@@ -105,7 +89,8 @@ def maintain(clone, key, session, occupied, slug, dry, fresh):
     if sync:
         require(clone.path.name in fresh, "mirror fetch unavailable")
     before = clone.fingerprint
-    reason = reason_for(clone, slug, idle, dry, session)
+    pr = current_pr(slug, clone.branch) if slug and clone.branch != clone.trunk else None
+    reason = reason_for(clone, pr, idle, dry, session)
     trunk = clone.trunk
     local = clone.git("rev-parse", "--verify", f"refs/heads/{trunk}^{{commit}}").decode().strip()
     tracking = f"refs/remotes/origin/{trunk}"
@@ -122,10 +107,7 @@ def maintain(clone, key, session, occupied, slug, dry, fresh):
                   f"{ref}:{tracking}")
         target = clone.git("rev-parse", "--verify", tracking).decode().strip()
 
-    if local != target:
-        if dry and not has_object(clone, target):
-            raise Refused(f"{reason}, fetch required to verify fast-forward")
-        require(ancestor(clone, local, target), "unpushed or diverged trunk")
+    check_target(clone, local, target, reason, dry)
     if clone.branch == trunk and local == target:
         return "skipped", "trunk up to date"
     action = "refreshed" if clone.branch == trunk else "reclaimed"
