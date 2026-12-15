@@ -52,6 +52,54 @@ $ jc [my prompt]             # just claude - starts claude in next open clone
 # jx [my prompt]             # or codex
 ```
 
+### Archive and restore work
+
+From the workspace root, close the session and any shells in the clone first.
+
+```console
+$ just archive p5 "waiting for feedback"    # prints the full archive ID
+$ just archived                             # newest first
+$ just restore p5                           # newest snapshot of p5
+$ just restore <full-archive-id>            # one specific snapshot
+```
+
+Archiving leaves the clone in place. The optional reason defaults to
+`manual`. The listing shows ID, UTC time, clone, branch, commit, reason,
+agent, session ID and title. Session fields use the newest discoverable
+session and can be empty. Restoring recovers files, not the transcript.
+
+Each snapshot includes the history reachable from HEAD, even unpushed
+commits, the staged tree and the working files including non-ignored
+untracked files. Git modes, symlinks and binary data survive. Ignored
+untracked files, empty directories, other branches, stashes, filesystem
+metadata and external object stores such as LFS are outside the snapshot.
+Use full SHA-1 clones on named branches. Spork refuses linked worktrees
+and their parents, shallow history, submodules, conflicted or special
+index entries, and content it cannot reproduce byte for byte.
+
+Archives live indefinitely in the private, unencrypted workspace directory
+`.spork.local/archives/`. Treat it as sensitive and budget for a full Git
+pack per snapshot. Spork validates the pack and recreates both trees in
+an empty repository before publishing by atomic rename. Interrupted writes
+stay out of the listing. Restore verifies again without the source or mirror.
+If a manifest is damaged, use an intact archive's full ID.
+
+Restore locks and claims a ready clone with the same origin. It skips
+occupied, pinned and incompatible targets, including ignored path collisions.
+It creates the original branch if available, otherwise a new
+`spork-restore-<ID prefix>` branch. It prints the destination and releases
+the claim when done. Both success and failure leave the archive available.
+If Git fails during checkout, inspect the target for a partially applied
+tree or new branch before retrying.
+
+For maintenance workers, source `tools/_lib.sh` and `tools/archive.sh`.
+Under one `begin_clone "$name" archiving` lock, capture
+`id=$(archive_locked "$name" "$reason")` and require
+`archive_matches_locked "$name" "$id"` before any cleanup. Both must
+succeed. The latter revalidates the pack, clone identity, branch, HEAD,
+index and working files. Repeat idle and session policy checks under that
+same lock. These helpers never clean the source or authorize a later reset.
+
 ## Setup
 
 ### New workspace
@@ -197,6 +245,9 @@ setting to add yourself is `POST_CLONE`.
 
 | Command | What it does |
 | --- | --- |
+| `just archive <name> [reason]` | Save work without cleaning the clone. |
+| `just archived` | List saved snapshots. |
+| `just restore <name\|ID>` | Recover a snapshot in a ready clone. |
 | `just log [N]` | List recent sessions. |
 | `just next` | Print the path of the next open clone. |
 | `just resume <id\|name>` | Reopen a past session. |
