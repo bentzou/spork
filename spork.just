@@ -132,7 +132,7 @@ pin name:
 unpin name:
     @./.spork/tools/reclaim.sh unpin {{quote(name)}}
 
-# Return idle clean clones to trunk, or preview with --dry-run.
+# Return eligible clones to trunk, archiving dirty work after seven idle days. Preview with --dry-run.
 [group('manage')]
 reclaim flag='':
     @./.spork/tools/reclaim.sh reclaim {{quote(flag)}}

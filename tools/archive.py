@@ -55,6 +55,7 @@ def contents(file):
 
 
 def check_repo(path):
+    require(stat.S_ISREG((path / ".git/index").lstat().st_mode), "unsupported index file")
     links = path / ".git/worktrees"
     require(git(path, "worktree", "list", "--porcelain", "-z").count(b"\0\0") == 1
             and (not os.path.lexists(links) or not any(links.iterdir())),
@@ -93,10 +94,7 @@ def check_inventory(path, files):
                     require(name in files, f"unsupported working file: {name}")
 
 
-def snapshot(path, head):
-    check_repo(path)
-    index = git(path, "write-tree").decode().strip()
-    tracked = tree(path, index)
+def working_files(path, head, tracked):
     base = tree(path, head)
     others = git(path, "ls-files", "--others", "--exclude-standard", "-z").split(b"\0")[:-1]
     actual = {}
@@ -114,6 +112,26 @@ def snapshot(path, head):
     for name in base.keys() - tracked.keys() - actual.keys():
         require(not os.path.lexists(path / name) or (path / name).is_dir(),
                 f"ignored file replaces staged deletion: {name}")
+    return actual
+
+
+def inventory(path, head):
+    """Read both trees without writing objects or refreshing the index."""
+    check_repo(path)
+    tracked = {}
+    for row in git(path, "ls-files", "--stage", "-z").split(b"\0")[:-1]:
+        meta, name = row.split(b"\t", 1)
+        mode, blob, stage = meta.split()
+        require(stage == b"0" and mode in (b"100644", b"100755", b"120000"),
+                "unsupported index entry")
+        tracked[os.fsdecode(name)] = (mode, blob)
+    return tracked, working_files(path, head, tracked)
+
+
+def snapshot(path, head):
+    check_repo(path)
+    index = git(path, "write-tree").decode().strip()
+    actual = working_files(path, head, tree(path, index))
     with tempfile.TemporaryDirectory(dir=path / ".git") as tmp:
         alternate = Path(tmp) / "index"
         git(path, "read-tree", index, index=alternate)
@@ -173,8 +191,8 @@ def origin_id():
     return hashlib.sha256(os.fsencode(os.environ["ORIGIN_URL"])).hexdigest()
 
 
-def match_source(clone, key, record):
-    clone.verify_lock(key)
+def match_source(clone, key, record, fd=9):
+    clone.verify_lock(key, fd)
     clone.check("archive", key, dry=True)
     require(record["clone"] == clone.path.name and record["origin"] == origin_id()
             and clone.branch == record["branch"]
@@ -182,8 +200,8 @@ def match_source(clone, key, record):
             "source differs from archive")
 
 
-def save(store, clone, key, reason, agent, session, title):
-    clone.verify_lock(key)
+def save(store, clone, key, reason, agent, session, title, fd=9):
+    clone.verify_lock(key, fd)
     clone.check("archive", key, dry=True)
     branch = clone.branch
     require(branch != "(detached)" and reason.strip(), "need a named branch and reason")
@@ -207,7 +225,7 @@ def save(store, clone, key, reason, agent, session, title):
             os.fsync(stream.fileno())
         verify(folder, read_record(folder, archive_id))
         sync_dir(folder)
-        match_source(clone, key, record)
+        match_source(clone, key, record, fd)
         target = store / archive_id
         require(not os.path.lexists(target), "archive already exists")
         folder.rename(target)
@@ -306,13 +324,7 @@ def restore(root, folder, record, names):
     raise Refused("no available compatible clone")
 
 
-def main(root, action, *args):
-    os.umask(0o077)
-    for key in list(os.environ):
-        if key.startswith("GIT_") and key not in ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM"):
-            del os.environ[key]
-    os.environ.update(GIT_NO_REPLACE_OBJECTS="1", GIT_NO_LAZY_FETCH="1")
-    root = Path(root).resolve()
+def archive_store(root):
     local = root / ".spork.local"
     store = local / "archives"
     store.mkdir(mode=0o700, exist_ok=True)
@@ -320,6 +332,17 @@ def main(root, action, *args):
             and store.stat().st_uid == os.getuid() and not store.stat().st_mode & 0o077,
             "archives must be a private directory")
     sync_dir(local)
+    return store
+
+
+def main(root, action, *args):
+    os.umask(0o077)
+    for key in list(os.environ):
+        if key.startswith("GIT_") and key not in ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM"):
+            del os.environ[key]
+    os.environ.update(GIT_NO_REPLACE_OBJECTS="1", GIT_NO_LAZY_FETCH="1")
+    root = Path(root).resolve()
+    store = archive_store(root)
     if action == "save":
         name, key, *metadata = args
         print(save(store, Clone(root, name), json.loads(key), *metadata))

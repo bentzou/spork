@@ -5,8 +5,9 @@ archive_tool() {
 }
 
 # Also callable by a maintenance worker inside its existing begin_clone lock.
-archive_locked() {
-    local name=$1 reason=$2 path="$BASE_DIR/$1" info agent file id="" title=""
+archive_session() {
+    local path="$BASE_DIR/$1" info file
+    id="" title=""
     info=$(spork_newest_session "$path") || return 1
     agent=${info%%|*}
     if [[ -n "$agent" ]]; then
@@ -15,7 +16,14 @@ archive_locked() {
         title=$(agent_session_title "$agent" "$file") || return 1
         [[ -n "$id" ]] || return 1
     fi
-    archive_tool save "$name" "$CLONE_KEY" "$reason" "$agent" "$id" "$title"
+    epoch=${info#*|}
+    epoch=${epoch%%|*}
+}
+
+archive_locked() {
+    local agent id title epoch
+    archive_session "$1" || return 1
+    archive_tool save "$1" "$CLONE_KEY" "$2" "$agent" "$id" "$title"
 }
 
 archive_matches_locked() {
@@ -27,6 +35,11 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
     # shellcheck source=_lib.sh
     . "$(dirname "${BASH_SOURCE[0]}")/_lib.sh"
     case "$1" in
+        session)
+            unset SPORK_SESSION_INVENTORY_FILE
+            archive_session "$2"
+            printf '%s\0' "${epoch:-0}" "$agent" "$id" "$title"
+            ;;
         archive) begin_clone "$2" archiving; archive_locked "$2" "${3:-manual}" ;;
         archived) archive_tool list ;;
         restore)

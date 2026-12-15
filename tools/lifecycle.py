@@ -131,9 +131,9 @@ class Clone:
         # A linked checkout must never masquerade as an independent pool slot.
         return [identity(self.path), identity(self.path / ".git")]
 
-    def verify_lock(self, key):
-        require(os.path.samestat(os.fstat(9), self.mutex.stat()), "wrong lock")
-        fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    def verify_lock(self, key, fd=9):
+        require(os.path.samestat(os.fstat(fd), self.mutex.stat()), "wrong lock")
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         require(self.checkout_id() == key, "clone replaced")
 
     def inspect(self):
@@ -204,7 +204,7 @@ class Clone:
         except FileNotFoundError:
             record = {}
         previous = record.copy()
-        self.has_baseline = record.get("identity") == self.key
+        self.has_baseline = record.get("identity") == self.key and "state" in record
         if not self.has_baseline:
             record = dict(identity=self.key, baseline=now, workspace=0, session=0)
         epochs = [record[k] for k in ("baseline", "workspace", "session")]
@@ -322,7 +322,7 @@ def main(root, action, *args):
             return
         clone.check(action, key)
         if action == "fetch" and args == ["mirror"]:
-            require(not clone.dirty and clone.branch != "(detached)", "dirty or detached")
+            require(clone.branch != "(detached)", "detached HEAD")
             require(clone.standalone(), "linked-worktrees")
             require(clone.git("config", "--get-all", "remote.mirror.fetch").strip()
                     == b"+refs/heads/*:refs/remotes/origin/*", "unsafe mirror refspec")

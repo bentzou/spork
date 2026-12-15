@@ -136,14 +136,23 @@ class ReclaimTest(Workspace):
         self.assertIn("0 updated · 1 reclaimed", self.just("status"))
 
     def test_background_reclaims_inactive_branch(self):
+        self.background_reclaim(False)
+
+    def test_background_archives_dirty_branch(self):
+        self.background_reclaim(True)
+
+    def background_reclaim(self, dirty):
         self.git("remote", "set-url", "origin", self.origin)
         (self.runtime.parent / "config").write_text(f"ORIGIN_URL={self.origin}\nTRUNK_BRANCH=main\n")
         mirror = self.runtime / "mirror.git"
         self.git("clone", "--mirror", self.origin, mirror)
         self.git("remote", "add", "mirror", mirror)
         self.git("config", "remote.mirror.fetch", "+refs/heads/*:refs/remotes/origin/*")
+        if dirty:
+            (self.path / "draft").write_text("save")
         self.idle(169)
         self.tool("sync-bg.sh")
+        self.assertIn(f"{int(dirty)} archived", self.just("status"))
         self.assertIn("reclaimed=1", (self.runtime / "sync.log").read_text())
         self.assertIn("0 updated · 1 reclaimed", self.just("status"))
         self.assertEqual(self.git("branch", "--show-current"), b"main\n")
@@ -182,6 +191,149 @@ class ReclaimTest(Workspace):
         file.write_text("ignored")
         self.assertIn("skipped=1", self.just("reclaim"))
         self.assertEqual(file.read_text(), "ignored")
+
+    def test_dirty_round_trip_and_merged_age_floor(self):
+        self.git("update-ref", "refs/remotes/origin/main", "main")
+        (self.path / "deleted").write_text("local only")
+        self.git("add", ".")
+        self.git("commit", "-qm", "unpublished")
+        self.pr(oid=self.git("rev-parse", "HEAD").decode().strip())
+        (self.path / "deleted").unlink()
+        file = self.path / "script"
+        file.write_text("staged")
+        self.git("add", "script")
+        file.write_text("modified")
+        file.chmod(0o755)
+        (self.path / "binary").write_bytes(b"\x00\xff")
+        (self.path / "link").symlink_to("script")
+        (self.path / ".git/info/exclude").write_text("cache\n")
+        (self.path / "cache").write_text("ignored")
+        store = self.runtime.parent / "archives"
+        self.assertIn("unknown idle age", self.just("reclaim"))
+        self.idle(167)
+        self.assertIn("idle less than 7d", self.just("reclaim"))
+        self.idle(168)
+        self.just("pin", "p1")
+        self.assertIn("pinned", self.just("reclaim"))
+        self.just("unpin", "p1")
+        before = self.git("status", "--porcelain")
+        head = self.git("rev-parse", "HEAD")
+        index = (self.path / ".git/index").read_bytes()
+        activity = self.activity.read_bytes()
+        self.assertIn("would reclaim (dirty, idle 7d, archive", self.just("reclaim", "--dry-run"))
+        self.assertIn("1 reclaimable", self.just("status"))
+        self.assertEqual(index, (self.path / ".git/index").read_bytes())
+        self.assertEqual(activity, self.activity.read_bytes())
+        self.assertFalse(store.exists())
+        report = self.just("reclaim")
+        self.assertIn("reclaimed=1", report)
+        self.assertIn("archived=1", report)
+        archive_id, = [p.name for p in store.iterdir()]
+        for output in (report, self.just("status")):
+            self.assertIn("just restore " + archive_id, output)
+        self.assertEqual(self.git("status", "--porcelain"), b"")
+        self.assertEqual(self.git("branch", "--show-current"), b"main\n")
+        self.assertEqual((self.path / "cache").read_text(), "ignored")
+        other = self.root / "p2"
+        self.git("clone", "-q", self.origin, other)
+        self.git("-C", other, "remote", "set-url", "origin", self.url)
+        shutil.rmtree(self.path)
+        self.just("restore", archive_id)
+        self.path = other
+        self.assertEqual(self.git("rev-parse", "HEAD"), head)
+        self.assertEqual(self.git("status", "--porcelain"), before)
+        self.assertEqual(self.git("show", ":script"), b"staged")
+        self.assertEqual((other / "script").read_text(), "modified")
+        self.assertTrue(os.access(other / "script", os.X_OK))
+        self.assertEqual((other / "binary").read_bytes(), b"\x00\xff")
+        self.assertEqual(os.readlink(other / "link"), "script")
+        self.assertIn(archive_id, self.just("archived"))
+
+    def test_dirty_trunk_exhaustion(self):
+        self.git("switch", "-q", "main")
+        (self.path / "draft").write_text("keep")
+        self.idle(169)
+        self.assertEqual(self.tool("claim.sh", self.pid).strip(), str(self.path))
+        self.assertIn("archived=1", (self.runtime / "last-reclaim").read_text())
+        self.assertIn("dirty, idle 7d", self.just("archived"))
+
+    def test_dirty_guards(self):
+        draft = self.path / "draft"
+        draft.write_text("keep")
+        self.idle(169)
+        fifo = self.root / "terminal"
+        os.mkfifo(fifo)
+        for command in (("sleep", "60"), ("bash", "-c", f"read -r line < '{fifo}'")):
+            server = self.start(*command, cwd=self.path)
+            self.assertIn("in use", self.just("reclaim"))
+            server.terminate()
+            server.wait()
+            self.idle(169)
+        for name in ("ps", "lsof"):
+            stub = self.root / name
+            stub.write_text("#!/bin/sh\nexit 1\n")
+            stub.chmod(0o755)
+            self.assertIn(name + " failed", self.just("reclaim"))
+            stub.unlink()
+        os.mkfifo(self.path / "pipe")
+        self.assertIn("unsupported", self.just("reclaim"))
+        (self.path / "pipe").unlink()
+        self.git("worktree", "add", "-q", "../side", "main")
+        self.assertIn("linked-worktrees", self.just("reclaim"))
+        self.assertEqual(draft.read_text(), "keep")
+        self.assertFalse((self.runtime.parent / "archives").exists())
+
+    def test_archive_fsync_disk_full(self):
+        draft = self.path / "draft"
+        draft.write_text("unsaved")
+        self.idle(169)
+        # Inject ENOSPC only while publishing in this disposable workspace.
+        (self.root / "sitecustomize.py").write_text("""
+import errno
+import os
+from pathlib import Path
+original = os.fsync
+def full(fd):
+    if any(Path(".spork.local/archives").glob(".writing-*/manifest.json")):
+        raise OSError(errno.ENOSPC, "archive disk full")
+    original(fd)
+os.fsync = full
+""")
+        self.env["PYTHONPATH"] = str(self.root)
+        report = self.just("reclaim")
+        self.assertIn("archive disk full", report)
+        self.assertIn("archived=0", report)
+        self.assertEqual(draft.read_text(), "unsaved")
+        self.assertEqual(self.just("archived").strip(), "")
+
+    def test_pack_failures_and_late_changes(self):
+        draft = self.path / "draft"
+        draft.write_text("original")
+        self.git("add", "draft")
+        draft.write_text("unstaged")
+        self.idle(169)
+        wrapper = self.root / "git"
+        real = shutil.which("git")
+        for command in ("printf truncated; exit 0", "printf partial; exit 1"):
+            wrapper.write_text(f'#!/bin/bash\ncase " $* " in *" pack-objects "*) {command};; esac\n'
+                               f'exec "{real}" "$@"\n')
+            wrapper.chmod(0o755)
+            self.assertIn("skipped=1", self.just("reclaim"))
+            self.assertEqual(self.just("archived").strip(), "")
+            self.assertEqual(draft.read_text(), "unstaged")
+        self.pin.parent.mkdir()
+        for command in ("printf broken > .spork.local/archives/*/objects.pack",
+                        f"touch '{self.pin}'", "echo newer > p1/draft"):
+            wrapper.write_text('#!/bin/bash\ncase " $* " in *" fsck "*)\n'
+                               'if ! compgen -G ".spork.local/archives/.writing-*/manifest.json" >/dev/null; then\n'
+                               f'{command}\nfi;; esac\nexec "{real}" "$@"\n')
+            report = self.just("reclaim")
+            self.assertIn("skipped=1", report)
+            self.assertIn("just restore", report)
+            self.assertEqual(self.git("show", ":draft"), b"original")
+            self.assertEqual(self.git("branch", "--show-current"), b"topic\n")
+            self.pin.unlink(missing_ok=True)
+        self.assertEqual(draft.read_text(), "newer\n")
 
     def test_guards(self):
         self.pr()
