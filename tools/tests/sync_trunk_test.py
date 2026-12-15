@@ -8,7 +8,7 @@ import unittest
 
 
 class SyncTrunkTest(unittest.TestCase):
-    def test_remote_wins_only_for_clean_unoccupied_trunk(self):
+    def test_only_fast_forward_clean_unoccupied_trunk(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             def git(*args):
@@ -32,14 +32,15 @@ class SyncTrunkTest(unittest.TestCase):
             mirror = runtime / "mirror.git"
             git("clone", "--mirror", origin, mirror)
             tips = {}
-            for name in ("p1", "p2", "p3", "p4", "p5", "p6"):
+            for name in ("p1", "p2", "p3", "p4", "p5", "p6", "p7"):
                 clone = workspace / name
                 git("clone", origin, clone)
                 git("-C", clone, "remote", "add", "mirror", mirror)
                 git("-C", clone, "config", "remote.mirror.fetch", "+refs/heads/*:refs/remotes/origin/*")
-                git("-C", clone, "commit", "--allow-empty", "-m", "local work")
+                if name == "p7":
+                    git("-C", clone, "commit", "--allow-empty", "-m", "local work")
                 tips[name] = git("-C", clone, "rev-parse", "HEAD")
-            # Simulate a manual pin after eligibility but before the reset.
+            # Simulate a manual pin after eligibility but before refresh.
             pins = runtime / "pins"
             pins.mkdir()
             hooks = workspace / "p6/.git/hooks"
@@ -57,16 +58,21 @@ class SyncTrunkTest(unittest.TestCase):
             git("-C", seed, "push", "origin", "main")
             target = git("-C", seed, "rev-parse", "HEAD")
             env = {**os.environ, "SPORK_PROC_SWEEP_LOADED": "1",
+                   "CODEX_SESSIONS_DIR": str(root / "codex"),
+                   "CLAUDE_PROJECTS_DIR": str(root / "claude"),
                    "SPORK_PROC_SWEEP": f"bash\t{workspace}/p5"}
             subprocess.run(["bash", str(workspace / ".spork/tools/sync-bg.sh")],
                            cwd=workspace, env=env, check=True)
             self.assertEqual(git("-C", workspace / "p1", "rev-parse", "HEAD"), target)
+            log = (runtime / "sync.log").read_text()
+            self.assertIn("refreshed=1", log)
+            self.assertIn("unpushed or diverged trunk", log)
             self.assertTrue((pins / "p6").exists())
             activity = runtime / "activity/p1"
             record = json.loads(activity.read_text())
             self.assertEqual(record["workspace"], 0)
             self.assertEqual(record["state"][1], target)
-            for name in ("p2", "p3", "p4", "p5", "p6"):
+            for name in ("p2", "p3", "p4", "p5", "p6", "p7"):
                 self.assertEqual(git("-C", workspace / name, "rev-parse", "HEAD"), tips[name])
             self.assertEqual((workspace / "p2/work.txt").read_text(), "keep")
             git("-C", workspace / "p1", "commit", "--allow-empty", "-m", "new local work")

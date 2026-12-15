@@ -135,9 +135,9 @@ Claims are published as complete directories and checked by PID and process
 start time. A dead owner's claim can be replaced. A malformed claim needs
 inspection before the clone can be reused.
 
-Create `.spork.local/runtime/pins/p1` to protect p1 and remove the marker to
-unpin it. Create the `pins` directory first if needed. A pin blocks claiming,
-syncing and cleaning, including `--force`. An owner can still release a claim.
+Use `just pin p1` to reserve a clone and `just unpin p1` to release the
+pin. Pins persist in `.spork.local/runtime/pins/` and block claims, sync
+and cleaning, including `--force`. An owner can still release a claim.
 Only full clones with their own `.git` directory and the configured origin
 are mutation targets. Missing process information, inconsistent Git state
 and uncertain identity stop maintenance. The locks coordinate Spork workers.
@@ -153,15 +153,37 @@ the resulting Git state without advancing activity. Status keeps AGE tied
 to the displayed session. Policy measures idle time from the latest of the
 baseline, session and workspace timestamps.
 
-Run `.spork/tools/policy.sh p1 86400` for a JSON preview with a one-day
-minimum idle time. It writes no activity or claims. Unknown age, a recent
-observation and linked worktrees prevent reclaim. A refusal returns a
-reason, and `snapshot-required` includes the checkout identity, HEAD, state
-fingerprint and idle seconds. This is a preview only. A future reclaim worker
-must acquire the same lock with `begin_clone`, run
-`lifecycle reclaim-plan NAME "$CLONE_KEY" SESSION_EPOCH MIN_IDLE_SECONDS`,
-create and verify a snapshot, then repeat the plan and check its identity,
-reason and state under that lock. No automatic reclaim or snapshot creation runs today.
+### Automatic reclaim
+
+`just reclaim --dry-run` previews each decision. It can query GitHub and
+read remote refs, but never fetches objects, creates runtime files or
+changes activity, claims, refs, the index or the working tree. If a commit
+is missing locally, the preview explains which check needs a fetch.
+
+`just reclaim` runs one pass. Background sync runs the same policy after
+refreshing the mirror. When no free clone is available, a pool claim runs
+one pass and retries once. No service runs between commands. `just status`
+shows the last pass's counts and reasons. Background runs also record them
+in `.spork.local/runtime/sync.log`.
+
+| Clean and unoccupied checkout | When it returns to current trunk |
+| --- | --- |
+| Trunk | Immediately, by fast-forward only. |
+| Merged PR | Immediately if the local tip equals or is an ancestor of the PR head, including squash merges. |
+| Closed, unmerged PR covering this tip | After both 24 hours closed and 24 hours idle. |
+| Other branches, including open PRs and branches with new local commits | After seven days idle. |
+
+For GitHub origins, reclaim queries `gh` directly. The cached PR column is
+only a hint. An open PR or newer use of a branch supersedes an old merge.
+`pr-123` resolves by number. Failed or ambiguous lookups skip the clone.
+Non-GitHub branches use the seven-day rule.
+
+Reclaim leaves local branches and their unpushed commits intact. It skips
+ahead or diverged trunk, linked worktrees and their parents, detached HEAD,
+dirty trees, live claims, parked terminals, servers, pins and uncertain
+states. It never runs `clean`, forces checkout or takes a snapshot. If a
+check fails after switching branches, the clone can remain on local trunk
+with the original branch still available.
 
 ## Config
 
@@ -192,6 +214,8 @@ setting to add yourself is `POST_CLONE`.
 | `just clean <name>` | Reset a clone back to `open`. |
 | `just clone [N]` | Add N clones to the pool (default 1). |
 | `just pull` | Update every clean clone. |
+| `just pin <name>` / `just unpin <name>` | Protect a clone or remove its pin. |
+| `just reclaim [--dry-run]` | Return eligible clones to trunk or preview decisions. |
 
 ### advanced — session history
 

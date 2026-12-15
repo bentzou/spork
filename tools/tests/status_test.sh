@@ -373,7 +373,7 @@ check "legacy row cell is plain" "#123" "$(field_of PR pX)"
 printf 'feature\t123\tmerged\t%s\n' "$oid" > "$WS/.spork.local/runtime/pr-map"
 last=$(status | tail -1)
 case "$last" in
-    *"1 merged"*"just clean pX"*) ok "footer nudges the reclaim" ;;
+    *"1 merged (pX)"*"just reclaim --dry-run"*) ok "footer nudges the reclaim" ;;
     *) bad "footer nudges the reclaim (got [$last])" ;;
 esac
 # ...and disappears when nothing is reclaimable.

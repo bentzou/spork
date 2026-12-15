@@ -241,9 +241,14 @@ class Clone:
         require(self.head != "(initial)", "unborn HEAD")
         if action in ("claim", "pick"):
             require(self.ready, "not ready")
-        if action in ("reset", "pull"):
+        if action == "pull":
             require(self.branch == self.trunk and not self.dirty, "not clean trunk")
         return age
+
+    def standalone(self):
+        checkouts = self.git("worktree", "list", "--porcelain", "-z")
+        links = self.path / ".git/worktrees"
+        return checkouts.count(b"\0\0") == 1 and (not links.exists() or not any(links.iterdir()))
 
     def reclaim_plan(self, key, session, minimum_idle):
         """Advisory only. Repeat under lock on both sides of a future snapshot."""
@@ -251,8 +256,7 @@ class Clone:
         reason = "recent" if age < minimum_idle else "snapshot-required"
         if not self.has_baseline:
             reason = "unknown-age"
-        checkouts = self.git("worktree", "list", "--porcelain", "-z")
-        if checkouts.count(b"\0\0") != 1:
+        if not self.standalone():
             reason = "linked-worktrees"
         return dict(reason=reason, identity=key, head=self.head,
                     state=self.fingerprint, idle_seconds=age)
@@ -305,7 +309,7 @@ def main(root, action, *args):
         lock(9, args[0])
         print(json.dumps(key))
         return
-    if action in ("fetch", "reset", "pull", "clean", "tunnels", "synced", "reclaim-plan"):
+    if action in ("fetch", "pull", "clean", "tunnels", "synced", "reclaim-plan"):
         clone.verify_lock(json.loads(args.pop(0)))
         if action == "reclaim-plan":
             print(json.dumps(clone.reclaim_plan(key, int(args[0]), int(args[1]))))
@@ -321,14 +325,14 @@ def main(root, action, *args):
                 require(not clone.owner() and not clone.pinned(), "claimed or pinned")
             return
         clone.check(action, key)
-        if action == "reset" or (action == "fetch" and args == ["mirror"]):
+        if action == "fetch" and args == ["mirror"]:
+            require(not clone.dirty and clone.branch != "(detached)", "dirty or detached")
+            require(clone.standalone(), "linked-worktrees")
+            require(clone.git("config", "--get-all", "remote.mirror.fetch").strip()
+                    == b"+refs/heads/*:refs/remotes/origin/*", "unsafe mirror refspec")
             mirror = clone.git("config", "--get-all", "remote.mirror.url").decode().splitlines()
             require(len(mirror) == 1 and Path(mirror[0]).resolve() == clone.runtime / "mirror.git",
                     "wrong mirror")
-        if action == "reset":
-            before, target = args
-            remote = clone.git("rev-parse", "--verify", f"refs/remotes/origin/{clone.trunk}^{{commit}}")
-            require(clone.head == before and remote.decode().strip() == target, "sync refs changed")
         if action == "clean":
             force, stage, base, target = args
             current = clone.git("rev-parse", "--verify", f"{base}^{{commit}}").decode().strip()
@@ -361,6 +365,17 @@ def main(root, action, *args):
                 print("pinned")
             elif live:
                 print("in use")
+        elif action in ("pin", "unpin"):
+            clone.inspect()
+            require(clone.key == key, "clone replaced")
+            if action == "pin":
+                clone.pin.parent.mkdir(parents=True, exist_ok=True)
+                if not clone.pinned():
+                    clone.pin.touch(exist_ok=False)
+                print(f"{name}: pinned")
+            else:
+                clone.pin.unlink(missing_ok=True)
+                print(f"{name}: unpinned")
         elif action == "release":
             if not os.path.lexists(clone.claim):
                 return

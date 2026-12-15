@@ -8,7 +8,7 @@ import time
 import unittest
 
 
-class LifecycleTest(unittest.TestCase):
+class Workspace(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -51,6 +51,8 @@ class LifecycleTest(unittest.TestCase):
         self.assertEqual(process.returncode == 0, ok, (script, out, err))
         return out
 
+
+class LifecycleTest(Workspace):
     def test_stale_claim_has_one_winner_and_late_release_is_safe(self):
         self.claim.mkdir(parents=True)
         (self.claim / "pid").write_text("999999")

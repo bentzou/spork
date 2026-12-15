@@ -109,6 +109,21 @@ clone *n:
 pull:
     @./.spork/tools/pull-all.sh
 
+# Protect a clone from automatic reuse and cleaning.
+[group('manage')]
+pin name:
+    @./.spork/tools/reclaim.sh pin {{quote(name)}}
+
+# Remove a clone's protection.
+[group('manage')]
+unpin name:
+    @./.spork/tools/reclaim.sh unpin {{quote(name)}}
+
+# Return idle clean clones to trunk, or preview with --dry-run.
+[group('manage')]
+reclaim flag='':
+    @./.spork/tools/reclaim.sh reclaim {{quote(flag)}}
+
 # Optional N: a count or "all" (defaults to 20). Closed sessions are included.
 # Recent agent sessions across the pool, newest first (no network).
 [group('advanced')]

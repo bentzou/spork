@@ -480,10 +480,8 @@ print_footer() {
     for n in ${merged_names[@]+"${merged_names[@]}"}; do
         joined+="${joined:+, }$n"
     done
-    if (( ${#merged_names[@]} == 1 )); then
-        note="1 merged — \`just clean $joined\` reclaims it"
-    elif (( ${#merged_names[@]} > 1 )); then
-        note="${#merged_names[@]} merged ($joined) — \`just clean <name>\` reclaims them"
+    if (( ${#merged_names[@]} > 0 )); then
+        note="${#merged_names[@]} merged ($joined) — verify with \`just reclaim --dry-run\`"
     fi
 
     if lifecycle syncing; then
@@ -535,3 +533,7 @@ print_footer() {
 }
 
 print_footer
+if [[ -f "$RUNTIME_DIR/last-reclaim" ]]; then
+    printf '\nLast '
+    cat "$RUNTIME_DIR/last-reclaim"
+fi
