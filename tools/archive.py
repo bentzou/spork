@@ -18,8 +18,7 @@ def git(path, *args, index=None, **kwargs):
     env = os.environ.copy()
     if index:
         env["GIT_INDEX_FILE"] = str(index)
-    return subprocess.run(["git", "--no-optional-locks", "-c", "core.hooksPath=/dev/null",
-                           "-c", "core.fsmonitor=false", "-C", path, *args],
+    return subprocess.run(["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", path, *args],
                           env=env, check=True, stdout=kwargs.pop("stdout", subprocess.PIPE),
                           **kwargs).stdout
 
@@ -73,6 +72,27 @@ def check_repo(path):
             "intent-to-add index")
 
 
+def check_inventory(path, files):
+    # Git silently omits sockets, pipes and some nested repositories from
+    # ls-files. Walk the non-ignored tree before trusting its inventory.
+    ignored = git(path, "ls-files", "--others", "--ignored", "--exclude-standard",
+                  "--directory", "-z").split(b"\0")[:-1]
+    excluded = {os.fsdecode(name).rstrip("/") for name in ignored}
+    pending = [path]
+    while pending:
+        with os.scandir(pending.pop()) as entries:
+            for entry in entries:
+                file = Path(entry.path)
+                name = str(file.relative_to(path))
+                if name == ".git" or name in excluded:
+                    continue
+                require(entry.name != ".git", f"nested repository: {name}")
+                if entry.is_dir(follow_symlinks=False):
+                    pending.append(file)
+                else:
+                    require(name in files, f"unsupported working file: {name}")
+
+
 def snapshot(path, head):
     check_repo(path)
     index = git(path, "write-tree").decode().strip()
@@ -90,6 +110,7 @@ def snapshot(path, head):
             continue  # tracked file replaced by a directory
         require(file.parent.resolve() == file.parent, "symlink in path")
         actual[name] = contents(file)
+    check_inventory(path, actual)
     for name in base.keys() - tracked.keys() - actual.keys():
         require(not os.path.lexists(path / name) or (path / name).is_dir(),
                 f"ignored file replaces staged deletion: {name}")
@@ -211,6 +232,7 @@ def preflight(clone, paths):
     path = clone.path
     check_repo(path)
     current = tree(path, clone.head)
+    check_inventory(path, current)
     require(all(contents(path / name) == entry for name, entry in current.items()),
             "target differs from HEAD")
     # Check even ignored files. read-tree handles tracked removals and refuses
@@ -220,6 +242,11 @@ def preflight(clone, paths):
         require(not os.path.lexists(file) and file.parent.resolve() == file.parent
                 and all(p.is_dir() or not os.path.lexists(p) for p in file.parents),
                 f"path collision: {name}")
+
+
+def branch_taken(refs, ref):
+    return any(old == ref or old.startswith(ref + "/") or ref.startswith(old + "/")
+               for old in refs)
 
 
 def restore(root, folder, record, names):
@@ -236,7 +263,6 @@ def restore(root, folder, record, names):
                 lock(handle.fileno(), "restoring")
                 key = clone.checkout_id()
                 clone.check("claim", key)
-                check_repo(path)
                 clone.take(owner, "restore")
             except (Refused, OSError, subprocess.SubprocessError, ValueError) as error:
                 print(f"skipping {name}: {error}", file=sys.stderr)
@@ -249,10 +275,10 @@ def restore(root, folder, record, names):
                     continue
                 branch = record["branch"]
                 refs = git(path, "for-each-ref", "--format=%(refname)", "refs/heads").decode().splitlines()
-                if "refs/heads/" + branch in refs:
+                if branch_taken(refs, "refs/heads/" + branch):
                     branch = "spork-restore-" + folder.name[:16]
                 ref = "refs/heads/" + branch
-                if ref in refs:
+                if branch_taken(refs, ref):
                     print(f"skipping {name}: branch already exists: {branch}", file=sys.stderr)
                     continue
                 unpack(path, folder, record)
@@ -262,6 +288,7 @@ def restore(root, folder, record, names):
                 clone.inspect()
                 require(clone.ready and clone.key == key and clone.head == before
                         and not clone.pinned() and clone.owner() == owner, "target changed")
+                check_repo(path)
                 git(path, "update-index", "--refresh")
                 git(path, "update-ref", ref, record["head"], "")
                 git(path, "read-tree", "-m", "-u", before, record["work"])

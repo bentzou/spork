@@ -61,6 +61,7 @@ class ArchiveTest(unittest.TestCase):
         (logs / "rollout-test.jsonl").write_text(
             '{"type":"session_meta","payload":{"id":"test-id","cwd":"' + str(self.src) +
             '","title":"Example title"}}\n')
+        (self.src / "cache").write_text("ignored")
         first = self.just("archive", "p5", "idle work")
         self.assertEqual(self.store.stat().st_mode & 0o777, 0o700)
         listing = self.just("archived")
@@ -82,6 +83,7 @@ class ArchiveTest(unittest.TestCase):
         self.assertEqual(self.git("status", "--porcelain", path=other), status)
         self.assertEqual(self.git("show", ":file", path=other), b"staged")
         self.assertEqual((other / "file").read_text(), "unstaged")
+        self.assertFalse((other / "cache").exists())
         self.assertEqual((other / "run me").read_bytes(), b"\x00\xff")
         self.assertTrue(os.access(other / "run me", os.X_OK))
         self.assertEqual(os.readlink(other / "link"), "file")
@@ -158,6 +160,9 @@ class ArchiveTest(unittest.TestCase):
         self.assertTrue(self.git("branch", "--show-current", path=self.dst).startswith(b"spork-restore-"))
 
     def test_unsupported_source(self):
+        os.mkfifo(self.src / "pipe")
+        self.just("archive", "p5", ok=False)
+        (self.src / "pipe").unlink()
         self.git("add", "-N", "run me")
         self.just("archive", "p5", ok=False)
         self.git("reset", "-q", "--", "run me")
