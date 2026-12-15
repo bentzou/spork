@@ -99,6 +99,19 @@ sync-setup:
 clean name *flags:
     @./.spork/tools/clean.sh "{{name}}" {{flags}}
 
+# Save a verified snapshot without cleaning the clone.
+[no-exit-message]
+[group('advanced')]
+[positional-arguments]
+archive name reason='manual':
+    @bash ./.spork/tools/archive.sh archive "$1" "$2"
+
+# List local snapshots, newest first.
+[no-exit-message]
+[group('advanced')]
+archived:
+    @bash ./.spork/tools/archive.sh archived
+
 # Create the next N clones using the local mirror (no network; default 1).
 [group('manage')]
 clone *n:
@@ -193,3 +206,10 @@ resume-codex id:
      trap 'bash "$rel" "$name" "$owner"' EXIT; \
      printf '\033]0;%s\007' "$name"; \
      cd "$cwd" && codex resume "$sid"
+
+# Recover the newest snapshot for a clone name or an exact archive ID.
+[no-exit-message]
+[group('advanced')]
+[positional-arguments]
+restore selector:
+    @bash ./.spork/tools/archive.sh restore "$1"

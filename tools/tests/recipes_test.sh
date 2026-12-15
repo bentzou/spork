@@ -61,7 +61,7 @@ check "use holds the daily loop" "claude codex status sync" \
     "$(awk '/\[use\]/{f=1;next} /\[/{f=0} f && NF{print $1}' <<<"$menu" | tr '\n' ' ' | sed 's/ $//')"
 check "manage holds pool upkeep" "clean clone pull" \
     "$(awk '/\[manage\]/{f=1;next} /\[/{f=0} f && NF{print $1}' <<<"$menu" | tr '\n' ' ' | sed 's/ $//')"
-check "advanced holds session history" "log next resume" \
+check "advanced holds session history" "archive archived log next resume restore" \
     "$(awk '/\[advanced\]/{f=1;next} /\[/{f=0} f && NF{print $1}' <<<"$menu" | tr '\n' ' ' | sed 's/ $//')"
 
 # ---------------------------------------------------------------------------
