@@ -54,7 +54,7 @@ fi
 # shellcheck disable=SC2034
 : "${CLONE_PREFIX:=p}"
 
-mkdir -p "$RUNTIME_DIR"
+[[ "${SPORK_READ_ONLY:-0}" == 1 ]] || mkdir -p "$RUNTIME_DIR"
 
 # Per-repo git settings that keep `just status` cheap on a large worktree.
 # core.untrackedCache caches the untracked-file scan, so `git status` does an

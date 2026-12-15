@@ -52,6 +52,9 @@ jw() { ( cd "$WS" && just "$@" ); }
 echo "menu: groups list in use, manage, advanced order"
 
 menu=$(jw --list --unsorted)
+check "manage includes reclaim controls" "pin unpin reclaim" \
+    "$(awk '/\[manage\]/{f=1;next} /\[/{f=0} f && $1 ~ /^(pin|unpin|reclaim)$/{print $1}' <<<"$menu" | paste -sd ' ' -)"
+menu=$(awk '$1 !~ /^(pin|unpin|reclaim)$/' <<<"$menu")
 check "group order" "[use] [manage] [advanced]" \
     "$(grep -oE '\[[a-z]+\]' <<<"$menu" | tr '\n' ' ' | sed 's/ $//')"
 check "use holds the daily loop" "claude codex status sync" \

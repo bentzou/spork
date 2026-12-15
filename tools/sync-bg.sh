@@ -6,8 +6,7 @@
 #   2. Fetch the shared bare mirror once (single network download).
 #   3. In parallel, for each clone with a 'mirror' remote configured:
 #        - git fetch mirror (local; updates origin/* tracking refs)
-#        - if branch == $TRUNK_BRANCH, tree clean and unoccupied: reset to origin
-#        - otherwise: leave branch work alone
+#        - run the shared reclaim pass after fanout
 #   4. Wait, log a `done` line.
 #
 # Output goes to $LOG_FILE (truncated per run).
@@ -34,6 +33,7 @@ bash "$SPORK_DIR/tools/recover-tunnels.sh" >> "$LOG_FILE" 2>&1
 
 if [[ ! -d "$MIRROR_DIR" ]]; then
     echo "mirror not found at $MIRROR_DIR — run \`just sync-setup\` first" >> "$LOG_FILE"
+    "$SPORK_DIR/tools/reclaim.sh" reclaim >> "$LOG_FILE" 2>&1
     exit 0
 fi
 
@@ -73,7 +73,7 @@ fetch_with_repair() {
     local path="$1" attempt fetch_err bad_ref repaired=0
     for ((attempt=0; attempt<6; attempt++)); do
         lifecycle fetch "$name" "$CLONE_KEY" mirror || { printf '%d|unavailable' "$repaired"; return 1; }
-        if fetch_err=$(git -C "$path" fetch mirror --prune --quiet 2>&1); then
+        if fetch_err=$(git -C "$path" fetch mirror --prune --no-prune-tags --no-tags --quiet 2>&1); then
             printf '%d|%s' "$repaired" "$fetch_err"
             return 0
         fi
@@ -107,6 +107,10 @@ sync_one() {
     else
         repaired="${fetch_out%%|*}"
         fetch_msg="${fetch_out#*|}"
+        if [[ "$fetch_msg" == unavailable ]]; then
+            printf '%s: skipped (unavailable)\n' "$name"
+            return
+        fi
         printf '%s: failed: fetch mirror: %s\n' "$name" "$(echo "$fetch_msg" | head -1)"
         return
     fi
@@ -114,58 +118,7 @@ sync_one() {
         repair_note=$(printf ' (repaired %d stale ref(s))' "$repaired")
     fi
 
-    local branch dirty_count
-    branch=$(git -C "$path" rev-parse --abbrev-ref HEAD 2>/dev/null || echo "?")
-    dirty_count=$(git -C "$path" status --porcelain 2>/dev/null | wc -l | tr -d ' ')
-
-    if [[ "$branch" != "$TRUNK_BRANCH" ]]; then
-        printf '%s: fetched only (branch=%s)%s\n' "$name" "$branch" "$repair_note"
-        return
-    fi
-
-    if (( dirty_count > 0 )); then
-        printf '%s: fetched only (dirty: %d uncommitted)%s\n' "$name" "$dirty_count" "$repair_note"
-        return
-    fi
-
-    if ! git -C "$path" rev-parse --verify --quiet "refs/remotes/origin/$TRUNK_BRANCH" >/dev/null; then
-        printf '%s: fetched only (no origin/%s ref)%s\n' "$name" "$TRUNK_BRANCH" "$repair_note"
-        return
-    fi
-
-    if (( mirror_fresh == 0 )); then
-        printf '%s: fetched only (remote refresh failed)%s\n' "$name" "$repair_note"
-        return
-    fi
-
-    if clone_occupied "$path"; then
-        printf '%s: fetched only (in use)%s\n' "$name" "$repair_note"
-        return
-    fi
-
-    local before after reset_err
-    before=$(git -C "$path" rev-parse HEAD) || return 1
-    local target
-    target=$(git -C "$path" rev-parse --verify "refs/remotes/origin/$TRUNK_BRANCH^{commit}") || return 1
-    if ! lifecycle reset "$name" "$CLONE_KEY" "$before" "$target"; then
-        printf '%s: fetched only (unavailable)\n' "$name"
-        return
-    fi
-    if ! reset_err=$(git -C "$path" reset --hard --quiet "$target" 2>&1); then
-        printf '%s: failed: reset to origin: %s\n' "$name" "$(echo "$reset_err" | head -1)"
-        return
-    fi
-    after=$(git -C "$path" rev-parse HEAD) || return 1
-    lifecycle synced "$name" "$CLONE_KEY" "$target" || {
-        printf '%s: failed: could not verify sync\n' "$name"
-        return
-    }
-
-    if [[ "$before" == "$after" ]]; then
-        printf '%s: up to date%s\n' "$name" "$repair_note"
-    else
-        printf '%s: pulled %s..%s%s\n' "$name" "${before:0:7}" "${after:0:7}" "$repair_note"
-    fi
+    printf '%s: fetched only%s\n' "$name" "$repair_note"
 }
 
 pids=()
@@ -182,7 +135,8 @@ for pid in "${pids[@]}"; do
     wait "$pid" 2>/dev/null || true
 done
 
-pulled=()
+# A failed clone fetch cannot authorize reuse via an old tracking ref.
+: > "$tmp_dir/fresh"
 fetched=()
 failed=()
 for ((j = 0; j < i; j++)); do
@@ -191,15 +145,18 @@ for ((j = 0; j < i; j++)); do
     name="${line%%:*}"
     rest="${line#*: }"
     case "$rest" in
-        "pulled "*)        pulled+=("$name") ;;
-        "up to date")      fetched+=("$name") ;;
-        "fetched only"*)   fetched+=("$name") ;;
+        "fetched only"*)   fetched+=("$name"); printf '%s\n' "$name" >> "$tmp_dir/fresh" ;;
         "failed"*)         failed+=("$name") ;;
         *) ;;  # skipped or unrecognized — not bucketed
     esac
 done
-rm -rf "$tmp_dir"
+if (( mirror_fresh )); then
+    "$SPORK_DIR/tools/reclaim.sh" sync "$tmp_dir/fresh" >> "$LOG_FILE" 2>&1
+else
+    echo "reclaim skipped (remote refresh failed)" >> "$LOG_FILE"
+fi
 
+rm -rf "$tmp_dir"
 end_epoch=$(date +%s)
 duration=$(( end_epoch - start_epoch ))
 printf '== done in %ss ==\n' "$duration" >> "$LOG_FILE"
@@ -208,10 +165,9 @@ printf '== done in %ss ==\n' "$duration" >> "$LOG_FILE"
 summary="$RUNTIME_DIR/last-sync"
 tmp_summary="$summary.tmp.$$"
 {
-    pulled_csv=$(IFS=,; printf '%s' "${pulled[*]:-}")
     fetched_csv=$(IFS=,; printf '%s' "${fetched[*]:-}")
     failed_csv=$(IFS=,; printf '%s' "${failed[*]:-}")
-    printf '%s %s pulled=%s fetched=%s failed=%s\n' \
-        "$end_epoch" "$duration" "$pulled_csv" "$fetched_csv" "$failed_csv"
+    printf '%s %s pulled= fetched=%s failed=%s\n' \
+        "$end_epoch" "$duration" "$fetched_csv" "$failed_csv"
 } > "$tmp_summary"
 mv "$tmp_summary" "$summary"
